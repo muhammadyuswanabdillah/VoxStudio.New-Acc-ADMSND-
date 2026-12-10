@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,10 +23,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Piano
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.LibraryMusic
@@ -52,19 +56,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.VoiceSourceType
 import com.example.data.model.VoiceoverTake
+import com.example.ui.components.ChordSheetBottomSheet
 import com.example.ui.components.LivePulseDot
 import com.example.ui.components.MasterPlayerCard
 import com.example.ui.components.SourceTypeBadge
 import com.example.ui.components.StudioAtmosphericBackground
+import com.example.ui.components.StudioThemeStripCard
+import com.example.ui.components.VoiceEffectStudioPanel
 import com.example.ui.components.formatTimecode
+import com.example.ui.theme.StudioThemeOption
 import com.example.ui.viewmodel.DataUiState
 import com.example.ui.viewmodel.StudioViewModel
 
@@ -72,6 +82,8 @@ import com.example.ui.viewmodel.StudioViewModel
 fun LibraryScreen(
     viewModel: StudioViewModel,
     userEmail: String,
+    selectedTheme: StudioThemeOption,
+    onSelectTheme: (StudioThemeOption) -> Unit,
     onSignOutClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -80,7 +92,15 @@ fun LibraryScreen(
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     val renderingTakeId by viewModel.renderingTakeId.collectAsStateWithLifecycle()
     val downloadingKey by viewModel.downloadingKey.collectAsStateWithLifecycle()
+    val voiceEffectSettings by viewModel.voiceEffectSettings.collectAsStateWithLifecycle()
+    val isProcessingEffects by viewModel.isProcessingEffects.collectAsStateWithLifecycle()
+    val chordGenState by viewModel.chordGenState.collectAsStateWithLifecycle()
+    val chordSheetModalVisible by viewModel.chordSheetModalVisible.collectAsStateWithLifecycle()
+    @Suppress("DEPRECATION")
+    val clipboardManager = LocalClipboardManager.current
 
+    var lastChordTake by remember { mutableStateOf<VoiceoverTake?>(null) }
+    var showEffectsPanel by remember { mutableStateOf(false) }
     var editingTake by remember { mutableStateOf<VoiceoverTake?>(null) }
     var editTitleDraft by remember { mutableStateOf("") }
 
@@ -175,6 +195,12 @@ fun LibraryScreen(
                 }
             }
 
+            Spacer(modifier = Modifier.height(12.dp))
+            StudioThemeStripCard(
+                selectedTheme = selectedTheme,
+                onSelectTheme = onSelectTheme
+            )
+
             if (playbackState.activeAudioKey != null) {
                 val activeKey = playbackState.activeAudioKey.orEmpty()
                 Spacer(modifier = Modifier.height(12.dp))
@@ -194,8 +220,77 @@ fun LibraryScreen(
                         if (shareIntent != null) {
                             context.startActivity(Intent.createChooser(shareIntent, "Bagikan Audio Voice Over"))
                         }
+                    },
+                    onTrimExportClick = {
+                        viewModel.openTrimAndExportSheet(activeKey, playbackState.title)
                     }
                 )
+
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { showEffectsPanel = !showEffectsPanel },
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("library_toggle_fx_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Equalizer,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (showEffectsPanel) {
+                            "Sembunyikan Panel Efek Suara"
+                        } else if (!voiceEffectSettings.isDefault) {
+                            "Panel Efek Suara (FX Aktif)"
+                        } else {
+                            "Efek Suara: Reverb, Pitch Shift & Echo"
+                        }
+                    )
+                }
+
+                AnimatedVisibility(visible = showEffectsPanel) {
+                    Column {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        VoiceEffectStudioPanel(
+                            effectSettings = voiceEffectSettings,
+                            isProcessing = isProcessingEffects,
+                            onEffectChange = { reverb, pitchSemitones, echo ->
+                                viewModel.updateEffectDraft(
+                                    reverb = reverb,
+                                    pitchSemitones = pitchSemitones,
+                                    echo = echo
+                                )
+                            },
+                            onCommitEffects = {
+                                viewModel.commitEffects(
+                                    targetAudioKey = activeKey,
+                                    autoPlay = playbackState.isPlaying
+                                )
+                            },
+                            onPresetSelected = { preset ->
+                                viewModel.applyEffectPreset(preset, targetAudioKey = activeKey)
+                            },
+                            onResetEffects = {
+                                viewModel.resetVoiceEffects(targetAudioKey = activeKey)
+                            },
+                            onPreviewWithEffects = {
+                                viewModel.commitEffects(targetAudioKey = activeKey, autoPlay = true)
+                            },
+                            onToggleStudioEnhancer = { clean, clarity ->
+                                viewModel.toggleStudioNoiseEnhance(
+                                    noiseClean = clean,
+                                    enhanceClarity = clarity,
+                                    targetAudioKey = activeKey
+                                )
+                            }
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(14.dp))
@@ -299,6 +394,23 @@ fun LibraryScreen(
                                         editingTake = take
                                         editTitleDraft = take.title
                                     },
+                                    onTrimExportClick = {
+                                        val fileName = take.audioFileName.ifBlank { "take_${take.id}.wav" }
+                                        val localFile = viewModel.audioEngine.getTakeFile(fileName)
+                                        if (localFile.exists() && localFile.length() > 44L) {
+                                            viewModel.openTrimAndExportSheet(fileName, take.title, take.id)
+                                        } else {
+                                            viewModel.playOrRenderTake(take)
+                                        }
+                                    },
+                                    onAutoChordClick = if (take.emotionPreset.startsWith("Lagu")) {
+                                        {
+                                            lastChordTake = take
+                                            viewModel.generateChordsForLibraryTake(take)
+                                        }
+                                    } else {
+                                        null
+                                    },
                                     onDeleteClick = { viewModel.deleteTake(take) }
                                 )
                             }
@@ -340,6 +452,22 @@ fun LibraryScreen(
             }
         )
     }
+
+    if (chordSheetModalVisible) {
+        ChordSheetBottomSheet(
+            chordState = chordGenState,
+            onRegenerateClick = {
+                lastChordTake?.let { viewModel.generateChordsForLibraryTake(it) }
+            },
+            onPlayChordClick = { chord -> viewModel.auditionSingleChord(chord) },
+            onPlayProgressionClick = { sheet -> viewModel.auditionChordProgression(sheet) },
+            onCopySheetClick = { sheet ->
+                clipboardManager.setText(AnnotatedString(viewModel.formatChordSheetText(sheet)))
+                viewModel.notifyMessage("Chord lagu disalin ke clipboard!")
+            },
+            onDismiss = { viewModel.closeChordSheetModal() }
+        )
+    }
 }
 
 @Composable
@@ -352,6 +480,8 @@ private fun TakeItemCard(
     onDownloadClick: () -> Unit,
     onShareClick: () -> Unit,
     onRenameClick: () -> Unit,
+    onTrimExportClick: () -> Unit,
+    onAutoChordClick: (() -> Unit)?,
     onDeleteClick: () -> Unit
 ) {
     val sourceType = if (take.voiceSourceType == VoiceSourceType.CLONED.name) {
@@ -511,6 +641,34 @@ private fun TakeItemCard(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (onAutoChordClick != null) {
+                        IconButton(
+                            onClick = onAutoChordClick,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("take_chord_button_${take.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Piano,
+                                contentDescription = "Auto chord lagu ${take.title}",
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = onTrimExportClick,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("take_trim_export_button_${take.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ContentCut,
+                            contentDescription = "Potong atau ekspor M4A ${take.title}",
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                     IconButton(
                         onClick = onRenameClick,
                         modifier = Modifier

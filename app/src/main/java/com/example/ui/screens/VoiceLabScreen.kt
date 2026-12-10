@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Mic
@@ -96,10 +97,14 @@ fun VoiceLabScreen(
     val clonePitchDraft by viewModel.clonePitchDraft.collectAsStateWithLifecycle()
     val cloneSpeedDraft by viewModel.cloneSpeedDraft.collectAsStateWithLifecycle()
     val isSavingClone by viewModel.isSavingClone.collectAsStateWithLifecycle()
-    val isRecording by viewModel.isRecordingSample.collectAsStateWithLifecycle()
+    val isRecordingRaw by viewModel.isRecordingSample.collectAsStateWithLifecycle()
+    val activeRecordingOwner by viewModel.activeRecordingOwner.collectAsStateWithLifecycle()
+    val isRecording = isRecordingRaw && (activeRecordingOwner == "voice_lab" || activeRecordingOwner == null)
     val recordingLevel by viewModel.recordingLevel.collectAsStateWithLifecycle()
     val recordingElapsedMs by viewModel.recordingElapsedMs.collectAsStateWithLifecycle()
     val profilesState by viewModel.voiceProfilesState.collectAsStateWithLifecycle()
+    val isEnhancingSample by viewModel.isEnhancingSample.collectAsStateWithLifecycle()
+    val enhancedSampleNotice by viewModel.enhancedSampleNotice.collectAsStateWithLifecycle()
 
     var permissionNotice by remember { mutableStateOf<String?>(null) }
 
@@ -401,7 +406,48 @@ fun VoiceLabScreen(
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(12.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        OutlinedButton(
+                            onClick = { viewModel.enhanceVoiceLabSample(context) },
+                            enabled = !isEnhancingSample && !isAnalyzing,
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .minimumInteractiveComponentSize()
+                                .testTag("enhance_sample_button")
+                        ) {
+                            if (isEnhancingSample) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Membersihkan Noise...", fontWeight = FontWeight.SemiBold)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.AutoFixHigh,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Jernihkan & Hapus Noise", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+
+                        if (!enhancedSampleNotice.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = enhancedSampleNotice.orEmpty(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
 
                         GradientPrimaryButton(
                             onClick = { viewModel.analyzeUploadedSample() },

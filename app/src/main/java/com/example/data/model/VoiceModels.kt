@@ -78,6 +78,130 @@ data class VoiceCloneAnalysis(
     val sampleFileName: String
 )
 
+data class VoiceEffectSettings(
+    val reverb: Float = 0f,
+    val pitchSemitones: Float = 0f,
+    val echo: Float = 0f,
+    val noiseClean: Boolean = false,
+    val enhanceClarity: Boolean = false
+) {
+    val isDefault: Boolean
+        get() = reverb <= 0.01f &&
+            kotlin.math.abs(pitchSemitones) < 0.1f &&
+            echo <= 0.01f &&
+            !noiseClean &&
+            !enhanceClarity
+
+    fun presetIdMatches(preset: VoiceEffectPreset): Boolean {
+        return kotlin.math.abs(reverb - preset.settings.reverb) < 0.02f &&
+            kotlin.math.abs(pitchSemitones - preset.settings.pitchSemitones) < 0.2f &&
+            kotlin.math.abs(echo - preset.settings.echo) < 0.02f &&
+            noiseClean == preset.settings.noiseClean &&
+            enhanceClarity == preset.settings.enhanceClarity
+    }
+}
+
+data class VoiceEffectPreset(
+    val id: String,
+    val label: String,
+    val settings: VoiceEffectSettings
+)
+
+enum class SongVoiceSourceMode {
+    TEMPLATE,
+    UPLOAD,
+    RECORD
+}
+
+data class SongGenrePreset(
+    val id: String,
+    val label: String,
+    val tagline: String,
+    val defaultBpm: Int,
+    val defaultChords: List<String>,
+    val musicalDirection: String
+)
+
+data class GeneratedSongPlan(
+    val title: String,
+    val genreId: String,
+    val bpm: Int,
+    val musicalKey: String,
+    val chordProgression: List<String>,
+    val lyrics: String,
+    val vocalDeliveryCue: String
+)
+
+data class SongChordSection(
+    val sectionName: String,
+    val chords: List<String>,
+    val lyricWithChords: String
+)
+
+data class ChordVoicingGuide(
+    val chord: String,
+    val guitarFrets: String,
+    val pianoNotes: String
+)
+
+data class GeneratedChordSheet(
+    val songTitle: String,
+    val musicalKey: String,
+    val bpm: Int,
+    val capoFret: Int,
+    val strummingPattern: String,
+    val progression: List<String>,
+    val sections: List<SongChordSection>,
+    val voicings: List<ChordVoicingGuide>
+)
+
+data class DubbingLanguage(
+    val code: String,
+    val label: String,
+    val nativeLabel: String,
+    val dubbingInstruction: String
+)
+
+data class DubbingAudioTranslation(
+    val detectedOriginalText: String,
+    val translatedDubScript: String,
+    val baseVoiceId: String,
+    val vocalCharacter: String,
+    val directionPrompt: String
+)
+
+enum class DuetMode {
+    DIALOG,
+    SONG_DUET
+}
+
+enum class SpeakerSlot {
+    A,
+    B
+}
+
+data class DuetTurnLine(
+    val id: String,
+    val speaker: SpeakerSlot,
+    val text: String
+)
+
+data class GeneratedDuetPlan(
+    val title: String,
+    val turns: List<DuetTurnLine>,
+    val bpm: Int,
+    val chordProgression: List<String>
+)
+
+enum class ExportAudioFormat(
+    val extension: String,
+    val mimeType: String,
+    val label: String
+) {
+    WAV("wav", "audio/wav", "WAV HD (Lossless)"),
+    M4A("m4a", "audio/mp4", "M4A Ringan (AAC)")
+}
+
 object StudioCatalog {
     val templateVoices: List<TemplateVoice> = listOf(
         TemplateVoice(
@@ -185,6 +309,86 @@ object StudioCatalog {
         EmotionPreset("Dramatic", "Dramatis", "cinematic, dramatic, intense gravitas with purposeful pauses"),
         EmotionPreset("News", "Berita", "crisp, authoritative broadcast news anchor diction"),
         EmotionPreset("Storyteller", "Bercerita", "expressive narrative storytelling with vivid vocal dynamics")
+    )
+
+    val voiceEffectPresets: List<VoiceEffectPreset> = listOf(
+        VoiceEffectPreset("dry", "Asli", VoiceEffectSettings(reverb = 0f, pitchSemitones = 0f, echo = 0f)),
+        VoiceEffectPreset("studio", "Studio Room", VoiceEffectSettings(reverb = 0.28f, pitchSemitones = 0f, echo = 0f)),
+        VoiceEffectPreset("hall", "Aula / Hall", VoiceEffectSettings(reverb = 0.68f, pitchSemitones = 0f, echo = 0.15f)),
+        VoiceEffectPreset("echo_radio", "Radio Echo", VoiceEffectSettings(reverb = 0.22f, pitchSemitones = 0f, echo = 0.55f)),
+        VoiceEffectPreset("deep_bass", "Deep Bass", VoiceEffectSettings(reverb = 0.35f, pitchSemitones = -4f, echo = 0.10f)),
+        VoiceEffectPreset("high_chip", "High Pitch", VoiceEffectSettings(reverb = 0.15f, pitchSemitones = 4.5f, echo = 0f)),
+        VoiceEffectPreset("scifi", "Arena Sci-Fi", VoiceEffectSettings(reverb = 0.55f, pitchSemitones = -2f, echo = 0.65f))
+    )
+
+    val songGenrePresets: List<SongGenrePreset> = listOf(
+        SongGenrePreset(
+            id = "pop_akustik",
+            label = "Pop Akustik",
+            tagline = "Hangat • 102 BPM",
+            defaultBpm = 102,
+            defaultChords = listOf("C", "G", "Am", "F"),
+            musicalDirection = "melodic warm acoustic pop singing with smooth phrasing and uplifting chorus lift"
+        ),
+        SongGenrePreset(
+            id = "lofi_chill",
+            label = "Lo-Fi Chill",
+            tagline = "Santai • 82 BPM",
+            defaultBpm = 82,
+            defaultChords = listOf("F", "Em", "Dm", "C"),
+            musicalDirection = "soft intimate dreamy R&B-lofi vocal cadence, laid-back behind-the-beat feel"
+        ),
+        SongGenrePreset(
+            id = "hiphop_rap",
+            label = "Hip-Hop / Rap",
+            tagline = "Ritmik • 94 BPM",
+            defaultBpm = 94,
+            defaultChords = listOf("Am", "F", "Dm", "E"),
+            musicalDirection = "tight rhythmic rap-singing flow with crisp consonant punch and confident cadence"
+        ),
+        SongGenrePreset(
+            id = "edm_synth",
+            label = "EDM / Synth",
+            tagline = "Enerjik • 124 BPM",
+            defaultBpm = 124,
+            defaultChords = listOf("Am", "F", "C", "G"),
+            musicalDirection = "high-energy festival synth-pop vocal with bright soaring chorus intensity"
+        ),
+        SongGenrePreset(
+            id = "rock_anthem",
+            label = "Rock Antem",
+            tagline = "Gahar • 116 BPM",
+            defaultBpm = 116,
+            defaultChords = listOf("E", "B", "C#m", "A"),
+            musicalDirection = "powerful stadium rock vocal projection with gritty emotional drive"
+        ),
+        SongGenrePreset(
+            id = "ballad_rnb",
+            label = "Ballad R&B",
+            tagline = "Emosional • 74 BPM",
+            defaultBpm = 74,
+            defaultChords = listOf("G", "D", "Em", "C"),
+            musicalDirection = "soulful expressive ballad vocal with sustained melodic warmth and tender vibrato"
+        ),
+        SongGenrePreset(
+            id = "dangdut_koplo",
+            label = "Koplo / Tropis",
+            tagline = "Joget • 134 BPM",
+            defaultBpm = 134,
+            defaultChords = listOf("Am", "G", "F", "E"),
+            musicalDirection = "lively festive Indonesian dangdut-pop vocal ornamentation and cheerful danceable rhythm"
+        )
+    )
+
+    val dubbingLanguages: List<DubbingLanguage> = listOf(
+        DubbingLanguage("en", "Inggris", "English", "Natural American/International English dubbing"),
+        DubbingLanguage("id", "Indonesia", "Bahasa Indonesia", "Natural conversational Indonesian dubbing"),
+        DubbingLanguage("ja", "Jepang", "日本語", "Natural expressive Japanese anime/broadcast dubbing"),
+        DubbingLanguage("ko", "Korea", "한국어", "Natural Seoul Korean drama/creator dubbing"),
+        DubbingLanguage("ar", "Arab", "العربية", "Clear Modern Standard Arabic narration"),
+        DubbingLanguage("zh", "Mandarin", "中文", "Natural Mandarin Chinese broadcast dubbing"),
+        DubbingLanguage("es", "Spanyol", "Español", "Natural Latin/Neutral Spanish dubbing"),
+        DubbingLanguage("fr", "Prancis", "Français", "Natural Parisian French dubbing")
     )
 
     val allowedBaseVoiceIds: Set<String> = templateVoices.map { it.baseVoiceId }.toSet()

@@ -1,5 +1,6 @@
 package com.example.ui.viewmodel
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
@@ -7,18 +8,32 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.VoiceAiService
 import com.example.audio.AudioEngine
+import com.example.audio.AudioEnhancerAndTrimProcessor
 import com.example.audio.PlaybackState
+import com.example.audio.SongAudioMixer
 import com.example.audio.UploadedAudioSample
+import com.example.data.model.DubbingLanguage
+import com.example.data.model.DuetMode
+import com.example.data.model.DuetTurnLine
 import com.example.data.model.EmotionPreset
+import com.example.data.model.ExportAudioFormat
+import com.example.data.model.GeneratedChordSheet
+import com.example.data.model.SongGenrePreset
+import com.example.data.model.SongVoiceSourceMode
+import com.example.data.model.SpeakerSlot
 import com.example.data.model.StudioCatalog
 import com.example.data.model.TemplateVoice
 import com.example.data.model.VoiceCloneAnalysis
+import com.example.data.model.VoiceEffectPreset
+import com.example.data.model.VoiceEffectSettings
 import com.example.data.model.VoiceProfile
 import com.example.data.model.VoiceSourceType
 import com.example.data.model.VoiceoverTake
 import com.example.data.repository.StudioRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -27,6 +42,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val TAG = "StudioViewModel"
 private const val STOP_TIMEOUT_MS = 5000L
@@ -82,6 +98,46 @@ sealed interface VoiceoverGenState {
     data object Generating : VoiceoverGenState
     data class Ready(val take: VoiceoverTake, val localFileName: String) : VoiceoverGenState
     data class Error(val message: String) : VoiceoverGenState
+}
+
+sealed interface SongGenState {
+    data object Idle : SongGenState
+    data object ComposingLyrics : SongGenState
+    data object AnalyzingVoice : SongGenState
+    data object SynthesizingVocal : SongGenState
+    data object MixingTrack : SongGenState
+    data class Ready(
+        val take: VoiceoverTake,
+        val localFileName: String,
+        val lyrics: String,
+        val genreLabel: String,
+        val bpm: Int,
+        val musicalKey: String,
+        val chords: List<String>
+    ) : SongGenState
+    data class Error(val message: String) : SongGenState
+}
+
+sealed interface DuetGenState {
+    data object Idle : DuetGenState
+    data class Generating(val currentTurn: Int, val totalTurns: Int, val statusLabel: String) : DuetGenState
+    data class Ready(val take: VoiceoverTake, val localFileName: String, val turnsCount: Int) : DuetGenState
+    data class Error(val message: String) : DuetGenState
+}
+
+data class TrimExportTarget(
+    val fileName: String,
+    val title: String,
+    val durationMs: Long,
+    val waveform: List<Float>,
+    val takeId: String? = null
+)
+
+sealed interface ChordGenState {
+    data object Idle : ChordGenState
+    data object Generating : ChordGenState
+    data class Ready(val sheet: GeneratedChordSheet) : ChordGenState
+    data class Error(val message: String) : ChordGenState
 }
 
 class StudioViewModel(
@@ -186,6 +242,143 @@ class StudioViewModel(
 
     private val _downloadingKey = MutableStateFlow<String?>(null)
     val downloadingKey: StateFlow<String?> = _downloadingKey.asStateFlow()
+
+    private val _voiceEffectSettings = MutableStateFlow(VoiceEffectSettings())
+    val voiceEffectSettings: StateFlow<VoiceEffectSettings> = _voiceEffectSettings.asStateFlow()
+
+    private val _isProcessingEffects = MutableStateFlow(false)
+    val isProcessingEffects: StateFlow<Boolean> = _isProcessingEffects.asStateFlow()
+
+    private var effectRenderJob: Job? = null
+
+    private val _activeRecordingOwner = MutableStateFlow<String?>(null)
+    val activeRecordingOwner: StateFlow<String?> = _activeRecordingOwner.asStateFlow()
+
+    // Dedicated Song Studio states
+    private val _songVoiceMode = MutableStateFlow(SongVoiceSourceMode.TEMPLATE)
+    val songVoiceMode: StateFlow<SongVoiceSourceMode> = _songVoiceMode.asStateFlow()
+
+    private val _songSelectedVoice = MutableStateFlow<SelectedVoice>(
+        SelectedVoice.Template(StudioCatalog.templateVoices.first())
+    )
+    val songSelectedVoice: StateFlow<SelectedVoice> = _songSelectedVoice.asStateFlow()
+
+    private val _songCustomSample = MutableStateFlow<UploadedAudioSample?>(null)
+    val songCustomSample: StateFlow<UploadedAudioSample?> = _songCustomSample.asStateFlow()
+
+    private val _songVoiceAnalysisState = MutableStateFlow<CloneAnalysisState>(CloneAnalysisState.Idle)
+    val songVoiceAnalysisState: StateFlow<CloneAnalysisState> = _songVoiceAnalysisState.asStateFlow()
+
+    private val _songTitle = MutableStateFlow("")
+    val songTitle: StateFlow<String> = _songTitle.asStateFlow()
+
+    private val _songTopicOrLyrics = MutableStateFlow(
+        "Langit pagi menyapa kota yang terjaga\nLangkah kecil membawa mimpi menyala\nBersama nada kita melaju tanpa ragu\nHari ini milik kita untuk bersinar selalu"
+    )
+    val songTopicOrLyrics: StateFlow<String> = _songTopicOrLyrics.asStateFlow()
+
+    private val _songSelectedGenre = MutableStateFlow(StudioCatalog.songGenrePresets.first())
+    val songSelectedGenre: StateFlow<SongGenrePreset> = _songSelectedGenre.asStateFlow()
+
+    private val _songInstrumentalMix = MutableStateFlow(0.68f)
+    val songInstrumentalMix: StateFlow<Float> = _songInstrumentalMix.asStateFlow()
+
+    private val _songBpm = MutableStateFlow(StudioCatalog.songGenrePresets.first().defaultBpm)
+    val songBpm: StateFlow<Int> = _songBpm.asStateFlow()
+
+    private val _songChords = MutableStateFlow(StudioCatalog.songGenrePresets.first().defaultChords)
+    val songChords: StateFlow<List<String>> = _songChords.asStateFlow()
+
+    private val _songMusicalKey = MutableStateFlow("C Major")
+    val songMusicalKey: StateFlow<String> = _songMusicalKey.asStateFlow()
+
+    private val _songVocalCue = MutableStateFlow(StudioCatalog.songGenrePresets.first().musicalDirection)
+    val songVocalCue: StateFlow<String> = _songVocalCue.asStateFlow()
+
+    private val _isComposingSongLyrics = MutableStateFlow(false)
+    val isComposingSongLyrics: StateFlow<Boolean> = _isComposingSongLyrics.asStateFlow()
+
+    private val _songGenState = MutableStateFlow<SongGenState>(SongGenState.Idle)
+    val songGenState: StateFlow<SongGenState> = _songGenState.asStateFlow()
+
+    // Noise Reducer & Voice Enhancer states
+    private val _isEnhancingSample = MutableStateFlow(false)
+    val isEnhancingSample: StateFlow<Boolean> = _isEnhancingSample.asStateFlow()
+
+    private val _enhancedSampleNotice = MutableStateFlow<String?>(null)
+    val enhancedSampleNotice: StateFlow<String?> = _enhancedSampleNotice.asStateFlow()
+
+    private val _songSampleEnhancedNotice = MutableStateFlow<String?>(null)
+    val songSampleEnhancedNotice: StateFlow<String?> = _songSampleEnhancedNotice.asStateFlow()
+
+    // Dubbing & Auto-Translate states
+    private val _selectedDubbingLanguage = MutableStateFlow(StudioCatalog.dubbingLanguages.first())
+    val selectedDubbingLanguage: StateFlow<DubbingLanguage> = _selectedDubbingLanguage.asStateFlow()
+
+    private val _isDubbingTranslating = MutableStateFlow(false)
+    val isDubbingTranslating: StateFlow<Boolean> = _isDubbingTranslating.asStateFlow()
+
+    // Duet & Multi-Speaker states
+    private val _duetMode = MutableStateFlow(DuetMode.DIALOG)
+    val duetMode: StateFlow<DuetMode> = _duetMode.asStateFlow()
+
+    private val _duetSpeakerA = MutableStateFlow<SelectedVoice>(
+        SelectedVoice.Template(StudioCatalog.templateVoices[0])
+    )
+    val duetSpeakerA: StateFlow<SelectedVoice> = _duetSpeakerA.asStateFlow()
+
+    private val _duetSpeakerB = MutableStateFlow<SelectedVoice>(
+        SelectedVoice.Template(StudioCatalog.templateVoices[1])
+    )
+    val duetSpeakerB: StateFlow<SelectedVoice> = _duetSpeakerB.asStateFlow()
+
+    private val _duetTitle = MutableStateFlow("Obrolan Studio Duet")
+    val duetTitle: StateFlow<String> = _duetTitle.asStateFlow()
+
+    private val _duetTopicDraft = MutableStateFlow("Bahas tren konten audio AI dan ide kreatif kreator lokal")
+    val duetTopicDraft: StateFlow<String> = _duetTopicDraft.asStateFlow()
+
+    private val _duetTurns = MutableStateFlow(
+        listOf(
+            DuetTurnLine("init_1", SpeakerSlot.A, "Halo semuanya! Hari ini kita bakal bahas cara bikin konten audio yang langsung mencuri perhatian."),
+            DuetTurnLine("init_2", SpeakerSlot.B, "Betul banget! Apalagi sekarang suara dialog dan lagu duet bisa diatur langsung dalam satu studio.")
+        )
+    )
+    val duetTurns: StateFlow<List<DuetTurnLine>> = _duetTurns.asStateFlow()
+
+    private val _duetSongGenre = MutableStateFlow(StudioCatalog.songGenrePresets.first())
+    val duetSongGenre: StateFlow<SongGenrePreset> = _duetSongGenre.asStateFlow()
+
+    private val _duetSongBpm = MutableStateFlow(StudioCatalog.songGenrePresets.first().defaultBpm)
+    val duetSongBpm: StateFlow<Int> = _duetSongBpm.asStateFlow()
+
+    private val _duetSongChords = MutableStateFlow(StudioCatalog.songGenrePresets.first().defaultChords)
+    val duetSongChords: StateFlow<List<String>> = _duetSongChords.asStateFlow()
+
+    private val _duetInstrumentalMix = MutableStateFlow(0.65f)
+    val duetInstrumentalMix: StateFlow<Float> = _duetInstrumentalMix.asStateFlow()
+
+    private val _isComposingDuet = MutableStateFlow(false)
+    val isComposingDuet: StateFlow<Boolean> = _isComposingDuet.asStateFlow()
+
+    private val _duetGenState = MutableStateFlow<DuetGenState>(DuetGenState.Idle)
+    val duetGenState: StateFlow<DuetGenState> = _duetGenState.asStateFlow()
+
+    // Trimmer & Multi-Format Export states
+    private val _trimExportTarget = MutableStateFlow<TrimExportTarget?>(null)
+    val trimExportTarget: StateFlow<TrimExportTarget?> = _trimExportTarget.asStateFlow()
+
+    private val _isTrimOrExportBusy = MutableStateFlow(false)
+    val isTrimOrExportBusy: StateFlow<Boolean> = _isTrimOrExportBusy.asStateFlow()
+
+    // Auto-Generate Chord Sheet states
+    private val _chordGenState = MutableStateFlow<ChordGenState>(ChordGenState.Idle)
+    val chordGenState: StateFlow<ChordGenState> = _chordGenState.asStateFlow()
+
+    private val _chordSheetModalVisible = MutableStateFlow(false)
+    val chordSheetModalVisible: StateFlow<Boolean> = _chordSheetModalVisible.asStateFlow()
+
+    private var chordGenJob: Job? = null
 
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
@@ -301,6 +494,7 @@ class StudioViewModel(
                     audioFileName = fileName
                 )
                 val saveResult = repository.saveVoiceoverTake(take)
+                _voiceEffectSettings.value = VoiceEffectSettings()
                 saveResult.onSuccess { docId ->
                     val savedTake = take.copy(id = docId)
                     _generationState.value = VoiceoverGenState.Ready(savedTake, fileName)
@@ -396,7 +590,9 @@ class StudioViewModel(
 
     fun startMicSampleRecording() {
         val result = audioEngine.startRecordingSample(viewModelScope)
-        result.onFailure { err ->
+        result.onSuccess {
+            _activeRecordingOwner.value = "voice_lab"
+        }.onFailure { err ->
             _snackbarMessage.value = err.localizedMessage ?: "Gagal memulai perekaman suara."
         }
     }
@@ -404,6 +600,7 @@ class StudioViewModel(
     fun stopMicSampleRecording() {
         viewModelScope.launch {
             val sample = audioEngine.stopRecordingSample()
+            _activeRecordingOwner.value = null
             if (sample != null) {
                 _uploadedSample.value = sample
                 _cloneAnalysisState.value = CloneAnalysisState.Idle
@@ -506,9 +703,16 @@ class StudioViewModel(
         val fileName = take.audioFileName.ifBlank { "take_${take.id}.wav" }
         val localFile = audioEngine.getTakeFile(fileName)
         if (localFile.exists() && localFile.length() > 44L) {
+            val isSameTrack = playbackState.value.activeAudioKey == fileName
+            val fileToPlay = if (isSameTrack) {
+                audioEngine.getEffectiveFile(fileName, !_voiceEffectSettings.value.isDefault)
+            } else {
+                _voiceEffectSettings.value = VoiceEffectSettings()
+                localFile
+            }
             audioEngine.playFile(
                 audioKey = fileName,
-                file = localFile,
+                file = fileToPlay,
                 title = take.title,
                 subtitle = "${take.voiceName} • ${take.emotionPreset}",
                 pitch = take.pitch.toFloat(),
@@ -521,33 +725,77 @@ class StudioViewModel(
         if (_renderingTakeId.value != null) return
         viewModelScope.launch {
             _renderingTakeId.value = take.id
-            val emotionInstruction = StudioCatalog.emotionPresets
-                .firstOrNull { it.id == take.emotionPreset }?.styleInstruction
-                ?: "natural clear studio delivery"
-            val result = voiceAiService.generateVoiceoverAudio(
-                scriptText = take.scriptText,
-                baseVoiceId = take.baseVoiceId,
-                directionPrompt = "Speak matching voice persona ${take.voiceName}.",
-                emotionInstruction = emotionInstruction
-            )
-            _renderingTakeId.value = null
-            result.onSuccess { audio ->
-                val (file, _) = audioEngine.saveGeneratedAudioAsWav(
-                    rawBytes = audio.audioBytes,
-                    mimeType = audio.mimeType,
-                    fileName = fileName
+            val isSong = take.emotionPreset.startsWith("Lagu")
+            if (isSong) {
+                val genreName = take.emotionPreset.removePrefix("Lagu • ").trim()
+                val genre = StudioCatalog.songGenrePresets
+                    .firstOrNull { it.label.equals(genreName, ignoreCase = true) }
+                    ?: StudioCatalog.songGenrePresets.first()
+                val vocalResult = voiceAiService.generateSingingVocalAudio(
+                    lyrics = take.scriptText,
+                    baseVoiceId = take.baseVoiceId,
+                    directionPrompt = "Perform in vocal persona ${take.voiceName}.",
+                    genre = genre,
+                    bpm = genre.defaultBpm,
+                    vocalCue = genre.musicalDirection
                 )
-                audioEngine.playFile(
-                    audioKey = fileName,
-                    file = file,
-                    title = take.title,
-                    subtitle = "${take.voiceName} • ${take.emotionPreset}",
-                    pitch = take.pitch.toFloat(),
-                    speed = take.speed.toFloat(),
-                    scope = viewModelScope
+                vocalResult.onSuccess { audio ->
+                    val mixResult = audioEngine.saveMixedSongWav(
+                        vocalRawBytes = audio.audioBytes,
+                        vocalMimeType = audio.mimeType,
+                        genre = genre,
+                        bpm = genre.defaultBpm,
+                        chords = genre.defaultChords,
+                        instrumentalMixLevel = 0.68f,
+                        fileName = fileName
+                    )
+                    _renderingTakeId.value = null
+                    mixResult.onSuccess { (file, _) ->
+                        audioEngine.playFile(
+                            audioKey = fileName,
+                            file = file,
+                            title = take.title,
+                            subtitle = "${take.voiceName} • ${take.emotionPreset}",
+                            pitch = take.pitch.toFloat(),
+                            speed = take.speed.toFloat(),
+                            scope = viewModelScope
+                        )
+                    }.onFailure { err ->
+                        _snackbarMessage.value = err.localizedMessage ?: "Gagal me-mix ulang lagu."
+                    }
+                }.onFailure { err ->
+                    _renderingTakeId.value = null
+                    _snackbarMessage.value = err.localizedMessage ?: "Gagal merender ulang lagu."
+                }
+            } else {
+                val emotionInstruction = StudioCatalog.emotionPresets
+                    .firstOrNull { it.id == take.emotionPreset }?.styleInstruction
+                    ?: "natural clear studio delivery"
+                val result = voiceAiService.generateVoiceoverAudio(
+                    scriptText = take.scriptText,
+                    baseVoiceId = take.baseVoiceId,
+                    directionPrompt = "Speak matching voice persona ${take.voiceName}.",
+                    emotionInstruction = emotionInstruction
                 )
-            }.onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Gagal merender ulang audio."
+                _renderingTakeId.value = null
+                result.onSuccess { audio ->
+                    val (file, _) = audioEngine.saveGeneratedAudioAsWav(
+                        rawBytes = audio.audioBytes,
+                        mimeType = audio.mimeType,
+                        fileName = fileName
+                    )
+                    audioEngine.playFile(
+                        audioKey = fileName,
+                        file = file,
+                        title = take.title,
+                        subtitle = "${take.voiceName} • ${take.emotionPreset}",
+                        pitch = take.pitch.toFloat(),
+                        speed = take.speed.toFloat(),
+                        scope = viewModelScope
+                    )
+                }.onFailure { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "Gagal merender ulang audio."
+                }
             }
         }
     }
@@ -584,8 +832,89 @@ class StudioViewModel(
         }
     }
 
+    private fun shouldUseEffectsForFile(fileName: String): Boolean {
+        if (_voiceEffectSettings.value.isDefault) return false
+        val activeKey = playbackState.value.activeAudioKey
+        val latestVoKey = (_generationState.value as? VoiceoverGenState.Ready)?.localFileName
+        val latestSongKey = (_songGenState.value as? SongGenState.Ready)?.localFileName
+        val latestDuetKey = (_duetGenState.value as? DuetGenState.Ready)?.localFileName
+        return activeKey == fileName || latestVoKey == fileName || latestSongKey == fileName || latestDuetKey == fileName
+    }
+
+    fun updateEffectDraft(
+        reverb: Float = _voiceEffectSettings.value.reverb,
+        pitchSemitones: Float = _voiceEffectSettings.value.pitchSemitones,
+        echo: Float = _voiceEffectSettings.value.echo,
+        noiseClean: Boolean = _voiceEffectSettings.value.noiseClean,
+        enhanceClarity: Boolean = _voiceEffectSettings.value.enhanceClarity
+    ) {
+        _voiceEffectSettings.value = VoiceEffectSettings(
+            reverb = reverb.coerceIn(0f, 1f),
+            pitchSemitones = pitchSemitones.coerceIn(-6f, 6f),
+            echo = echo.coerceIn(0f, 1f),
+            noiseClean = noiseClean,
+            enhanceClarity = enhanceClarity
+        )
+    }
+
+    fun toggleStudioNoiseEnhance(
+        noiseClean: Boolean,
+        enhanceClarity: Boolean,
+        targetAudioKey: String? = null
+    ) {
+        _voiceEffectSettings.value = _voiceEffectSettings.value.copy(
+            noiseClean = noiseClean,
+            enhanceClarity = enhanceClarity
+        )
+        commitEffects(targetAudioKey = targetAudioKey, autoPlay = playbackState.value.isPlaying)
+    }
+
+    fun applyEffectPreset(preset: VoiceEffectPreset, targetAudioKey: String? = null) {
+        _voiceEffectSettings.value = preset.settings.copy(
+            noiseClean = _voiceEffectSettings.value.noiseClean,
+            enhanceClarity = _voiceEffectSettings.value.enhanceClarity
+        )
+        commitEffects(targetAudioKey = targetAudioKey, autoPlay = true)
+    }
+
+    fun resetVoiceEffects(targetAudioKey: String? = null) {
+        _voiceEffectSettings.value = VoiceEffectSettings()
+        commitEffects(targetAudioKey = targetAudioKey, autoPlay = playbackState.value.isPlaying)
+    }
+
+    fun commitEffects(targetAudioKey: String? = null, autoPlay: Boolean = false) {
+        val audioKey = targetAudioKey
+            ?: playbackState.value.activeAudioKey
+            ?: (_generationState.value as? VoiceoverGenState.Ready)?.localFileName
+            ?: (_songGenState.value as? SongGenState.Ready)?.localFileName
+            ?: (_duetGenState.value as? DuetGenState.Ready)?.localFileName
+            ?: return
+
+        val snapshot = _voiceEffectSettings.value
+        effectRenderJob?.cancel()
+        effectRenderJob = viewModelScope.launch {
+            _isProcessingEffects.value = true
+            val result = audioEngine.applyEffectsToTake(audioKey, snapshot)
+            _isProcessingEffects.value = false
+            result.onSuccess { (file, _) ->
+                if (playbackState.value.activeAudioKey == audioKey) {
+                    audioEngine.reloadActiveAudioFile(
+                        audioKey = audioKey,
+                        file = file,
+                        scope = viewModelScope,
+                        forcePlay = autoPlay
+                    )
+                }
+            }.onFailure { err ->
+                if (err !is CancellationException) {
+                    _snackbarMessage.value = err.localizedMessage ?: "Gagal menerapkan efek suara."
+                }
+            }
+        }
+    }
+
     fun buildShareIntent(fileName: String, title: String): Intent? {
-        val file = audioEngine.getTakeFile(fileName)
+        val file = audioEngine.getEffectiveFile(fileName, shouldUseEffectsForFile(fileName))
         return audioEngine.buildShareAudioIntent(file, title)
     }
 
@@ -595,9 +924,10 @@ class StudioViewModel(
         onNeedDocumentPicker: (suggestedFileName: String) -> Unit
     ) {
         if (_downloadingKey.value != null) return
+        val useFx = shouldUseEffectsForFile(fileName)
         viewModelScope.launch {
             _downloadingKey.value = fileName
-            val result = audioEngine.saveAudioToDownloads(fileName, title)
+            val result = audioEngine.saveAudioToDownloads(fileName, title, useFx = useFx)
             _downloadingKey.value = null
             result.onSuccess { savedPath ->
                 _snackbarMessage.value = "Audio disimpan ke $savedPath"
@@ -627,22 +957,60 @@ class StudioViewModel(
 
         viewModelScope.launch {
             _downloadingKey.value = take.id
-            val emotionInstruction = StudioCatalog.emotionPresets
-                .firstOrNull { it.id == take.emotionPreset }?.styleInstruction
-                ?: "natural clear studio delivery"
-            val aiResult = voiceAiService.generateVoiceoverAudio(
-                scriptText = take.scriptText,
-                baseVoiceId = take.baseVoiceId,
-                directionPrompt = "Speak matching voice persona ${take.voiceName}.",
-                emotionInstruction = emotionInstruction
-            )
-            aiResult.onSuccess { audio ->
-                audioEngine.saveGeneratedAudioAsWav(
-                    rawBytes = audio.audioBytes,
-                    mimeType = audio.mimeType,
-                    fileName = fileName
+            val isSong = take.emotionPreset.startsWith("Lagu")
+            val saveReady: Result<Unit> = if (isSong) {
+                val genreName = take.emotionPreset.removePrefix("Lagu • ").trim()
+                val genre = StudioCatalog.songGenrePresets
+                    .firstOrNull { it.label.equals(genreName, ignoreCase = true) }
+                    ?: StudioCatalog.songGenrePresets.first()
+                val vocalResult = voiceAiService.generateSingingVocalAudio(
+                    lyrics = take.scriptText,
+                    baseVoiceId = take.baseVoiceId,
+                    directionPrompt = "Perform in vocal persona ${take.voiceName}.",
+                    genre = genre,
+                    bpm = genre.defaultBpm,
+                    vocalCue = genre.musicalDirection
                 )
-                val saveResult = audioEngine.saveAudioToDownloads(fileName, take.title)
+                vocalResult.fold(
+                    onSuccess = { audio ->
+                        audioEngine.saveMixedSongWav(
+                            vocalRawBytes = audio.audioBytes,
+                            vocalMimeType = audio.mimeType,
+                            genre = genre,
+                            bpm = genre.defaultBpm,
+                            chords = genre.defaultChords,
+                            instrumentalMixLevel = 0.68f,
+                            fileName = fileName
+                        ).map { Unit }
+                    },
+                    onFailure = { Result.failure(it) }
+                )
+            } else {
+                val emotionInstruction = StudioCatalog.emotionPresets
+                    .firstOrNull { it.id == take.emotionPreset }?.styleInstruction
+                    ?: "natural clear studio delivery"
+                val aiResult = voiceAiService.generateVoiceoverAudio(
+                    scriptText = take.scriptText,
+                    baseVoiceId = take.baseVoiceId,
+                    directionPrompt = "Speak matching voice persona ${take.voiceName}.",
+                    emotionInstruction = emotionInstruction
+                )
+                aiResult.map { audio ->
+                    audioEngine.saveGeneratedAudioAsWav(
+                        rawBytes = audio.audioBytes,
+                        mimeType = audio.mimeType,
+                        fileName = fileName
+                    )
+                    Unit
+                }
+            }
+
+            saveReady.onSuccess {
+                val saveResult = audioEngine.saveAudioToDownloads(
+                    fileName = fileName,
+                    displayTitle = take.title,
+                    useFx = shouldUseEffectsForFile(fileName)
+                )
                 _downloadingKey.value = null
                 saveResult.onSuccess { savedPath ->
                     _snackbarMessage.value = "Audio disimpan ke $savedPath"
@@ -660,11 +1028,18 @@ class StudioViewModel(
         }
     }
 
-    fun saveAudioToChosenUri(fileName: String, targetUri: Uri) {
+    fun saveAudioToChosenUri(
+        fileName: String,
+        targetUri: Uri,
+        format: ExportAudioFormat = ExportAudioFormat.WAV
+    ) {
+        val useFx = shouldUseEffectsForFile(fileName)
         viewModelScope.launch {
-            val result = audioEngine.copyAudioToUri(fileName, targetUri)
+            _isTrimOrExportBusy.value = true
+            val result = audioEngine.copyAudioToUri(fileName, targetUri, useFx = useFx, format = format)
+            _isTrimOrExportBusy.value = false
             result.onSuccess {
-                _snackbarMessage.value = "Audio WAV berhasil disimpan ke perangkat!"
+                _snackbarMessage.value = "Audio ${format.name} berhasil disimpan ke perangkat!"
             }.onFailure { err ->
                 _snackbarMessage.value = err.localizedMessage ?: "Gagal menyimpan file audio."
             }
@@ -682,6 +1057,940 @@ class StudioViewModel(
 
     fun seekTo(positionMs: Int) {
         audioEngine.seekTo(positionMs)
+    }
+
+    // ---- Song Studio Feature Methods ----
+
+    fun selectSongVoiceMode(mode: SongVoiceSourceMode) {
+        _songVoiceMode.value = mode
+        if (_songGenState.value is SongGenState.Error) {
+            _songGenState.value = SongGenState.Idle
+        }
+    }
+
+    fun selectSongTemplateVoice(template: TemplateVoice) {
+        _songSelectedVoice.value = SelectedVoice.Template(template)
+    }
+
+    fun selectSongClonedVoice(profile: VoiceProfile) {
+        _songSelectedVoice.value = SelectedVoice.Cloned(profile)
+    }
+
+    fun selectSongGenre(genre: SongGenrePreset) {
+        _songSelectedGenre.value = genre
+        _songBpm.value = genre.defaultBpm
+        _songChords.value = genre.defaultChords
+        _songVocalCue.value = genre.musicalDirection
+    }
+
+    fun updateSongTitle(title: String) {
+        _songTitle.value = title.take(80)
+    }
+
+    fun updateSongTopicOrLyrics(text: String) {
+        _songTopicOrLyrics.value = text.take(1500)
+    }
+
+    fun updateSongInstrumentalMix(value: Float) {
+        _songInstrumentalMix.value = value.coerceIn(0f, 1f)
+    }
+
+    fun handleSongPickedAudioUri(uri: Uri) {
+        viewModelScope.launch {
+            val result = audioEngine.readAudioFromUri(uri)
+            result.onSuccess { sample ->
+                _songCustomSample.value = sample
+                _songVoiceAnalysisState.value = CloneAnalysisState.Idle
+                _snackbarMessage.value = "File suara '${sample.fileName}' dimuat. Menganalisis karakter vokal..."
+                analyzeSongSampleInternal(sample)
+            }.onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: "Gagal membaca file audio."
+            }
+        }
+    }
+
+    fun startSongMicRecording() {
+        val result = audioEngine.startRecordingSample(viewModelScope)
+        result.onSuccess {
+            _activeRecordingOwner.value = "song_studio"
+        }.onFailure { err ->
+            _snackbarMessage.value = err.localizedMessage ?: "Gagal memulai perekaman suara."
+        }
+    }
+
+    fun stopSongMicRecording() {
+        viewModelScope.launch {
+            val sample = audioEngine.stopRecordingSample()
+            _activeRecordingOwner.value = null
+            if (sample != null) {
+                _songCustomSample.value = sample
+                _songVoiceAnalysisState.value = CloneAnalysisState.Idle
+                _snackbarMessage.value = "Rekaman selesai. Menganalisis karakter vokal..."
+                analyzeSongSampleInternal(sample)
+            } else {
+                _snackbarMessage.value = "Rekaman terlalu pendek. Rekam minimal 2 detik suara."
+            }
+        }
+    }
+
+    private suspend fun analyzeSongSampleInternal(sample: UploadedAudioSample): VoiceCloneAnalysis? {
+        _songVoiceAnalysisState.value = CloneAnalysisState.Analyzing
+        val result = voiceAiService.analyzeVoiceSample(
+            audioBytes = sample.bytes,
+            mimeType = sample.mimeType,
+            sampleFileName = sample.fileName
+        )
+        return result.fold(
+            onSuccess = { analysis ->
+                _songVoiceAnalysisState.value = CloneAnalysisState.Ready(analysis)
+                analysis
+            },
+            onFailure = { err ->
+                _songVoiceAnalysisState.value = CloneAnalysisState.Error(
+                    err.localizedMessage ?: "Gagal menganalisis karakter suara dari sampel."
+                )
+                null
+            }
+        )
+    }
+
+    fun composeSongLyricsWithAi() {
+        if (_isComposingSongLyrics.value) return
+        val draft = _songTopicOrLyrics.value.trim()
+        if (draft.isEmpty()) {
+            _snackbarMessage.value = "Tulis tema lagu atau draf lirik singkat terlebih dahulu."
+            return
+        }
+        viewModelScope.launch {
+            _isComposingSongLyrics.value = true
+            val result = voiceAiService.composeSongPlan(
+                topicOrDraft = draft,
+                genre = _songSelectedGenre.value,
+                preferredTitle = _songTitle.value
+            )
+            _isComposingSongLyrics.value = false
+            result.onSuccess { plan ->
+                if (_songTitle.value.isBlank()) {
+                    _songTitle.value = plan.title
+                }
+                _songTopicOrLyrics.value = plan.lyrics
+                _songBpm.value = plan.bpm
+                _songChords.value = plan.chordProgression
+                _songMusicalKey.value = plan.musicalKey
+                _songVocalCue.value = plan.vocalDeliveryCue
+                _snackbarMessage.value = "Lirik & aransemen '${plan.title}' (${plan.bpm} BPM) siap!"
+            }.onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: "Gagal membuat lirik lagu."
+            }
+        }
+    }
+
+    fun generateFullSong() {
+        val currentState = _songGenState.value
+        if (currentState is SongGenState.ComposingLyrics ||
+            currentState is SongGenState.AnalyzingVoice ||
+            currentState is SongGenState.SynthesizingVocal ||
+            currentState is SongGenState.MixingTrack
+        ) return
+
+        val rawLyricsOrTopic = _songTopicOrLyrics.value.trim()
+        if (rawLyricsOrTopic.isEmpty()) {
+            _songGenState.value = SongGenState.Error("Masukkan topik atau lirik lagu terlebih dahulu.")
+            return
+        }
+
+        val mode = _songVoiceMode.value
+        val genre = _songSelectedGenre.value
+        val mixLevel = _songInstrumentalMix.value
+
+        if ((mode == SongVoiceSourceMode.UPLOAD || mode == SongVoiceSourceMode.RECORD) &&
+            _songCustomSample.value == null
+        ) {
+            _songGenState.value = SongGenState.Error(
+                if (mode == SongVoiceSourceMode.UPLOAD) {
+                    "Unggah file audio suara terlebih dahulu."
+                } else {
+                    "Rekam sampel suara lewat mikrofon terlebih dahulu."
+                }
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            // 1. Resolve Voice DNA (either Template/Clone profile or Upload/Record sample)
+            var voiceName: String
+            var baseVoiceId: String
+            var directionPrompt: String
+            var pitchMultiplier: Double
+            var speedMultiplier: Double
+            var sourceType: VoiceSourceType
+
+            if (mode == SongVoiceSourceMode.TEMPLATE) {
+                val chosen = _songSelectedVoice.value
+                voiceName = chosen.displayName
+                baseVoiceId = chosen.baseVoiceId
+                directionPrompt = chosen.directionPrompt
+                pitchMultiplier = chosen.defaultPitch.toDouble()
+                speedMultiplier = chosen.defaultSpeed.toDouble()
+                sourceType = chosen.sourceType
+            } else {
+                val sample = _songCustomSample.value ?: return@launch
+                val existingAnalysis = (_songVoiceAnalysisState.value as? CloneAnalysisState.Ready)?.analysis
+                val analysis = existingAnalysis ?: run {
+                    _songGenState.value = SongGenState.AnalyzingVoice
+                    analyzeSongSampleInternal(sample)
+                }
+                if (analysis == null) {
+                    val errMsg = (_songVoiceAnalysisState.value as? CloneAnalysisState.Error)?.message
+                        ?: "Gagal menganalisis sampel suara."
+                    _songGenState.value = SongGenState.Error(errMsg)
+                    return@launch
+                }
+                voiceName = if (mode == SongVoiceSourceMode.RECORD) {
+                    "Rekaman (${analysis.suggestedName.removePrefix("Clone:").trim()})"
+                } else {
+                    "Upload (${analysis.suggestedName.removePrefix("Clone:").trim()})"
+                }.take(60)
+                baseVoiceId = analysis.baseVoiceId
+                directionPrompt = analysis.directionPrompt
+                pitchMultiplier = analysis.recommendedPitch
+                speedMultiplier = analysis.recommendedSpeed
+                sourceType = VoiceSourceType.CLONED
+            }
+
+            // 2. Ensure singable lyrics & musical plan exist
+            val linesCount = rawLyricsOrTopic.lines().count { it.trim().isNotEmpty() }
+            var finalTitle = _songTitle.value.trim()
+            var finalLyrics = rawLyricsOrTopic
+            var finalBpm = _songBpm.value
+            var finalChords = _songChords.value
+            var finalKey = _songMusicalKey.value
+            var finalCue = _songVocalCue.value
+
+            if (linesCount < 3 || finalTitle.isEmpty()) {
+                _songGenState.value = SongGenState.ComposingLyrics
+                val planResult = voiceAiService.composeSongPlan(
+                    topicOrDraft = rawLyricsOrTopic,
+                    genre = genre,
+                    preferredTitle = finalTitle
+                )
+                planResult.onSuccess { plan ->
+                    finalTitle = plan.title
+                    finalLyrics = plan.lyrics
+                    finalBpm = plan.bpm
+                    finalChords = plan.chordProgression
+                    finalKey = plan.musicalKey
+                    finalCue = plan.vocalDeliveryCue
+                    _songTitle.value = plan.title
+                    _songTopicOrLyrics.value = plan.lyrics
+                    _songBpm.value = plan.bpm
+                    _songChords.value = plan.chordProgression
+                    _songMusicalKey.value = plan.musicalKey
+                    _songVocalCue.value = plan.vocalDeliveryCue
+                }.onFailure { err ->
+                    if (linesCount < 2) {
+                        _songGenState.value = SongGenState.Error(
+                            err.localizedMessage ?: "Gagal menyusun lirik lagu."
+                        )
+                        return@launch
+                    }
+                    if (finalTitle.isEmpty()) finalTitle = "Lagu ${genre.label}"
+                }
+            }
+
+            // 3. Synthesize singing vocal audio via Gemini TTS
+            _songGenState.value = SongGenState.SynthesizingVocal
+            val vocalResult = voiceAiService.generateSingingVocalAudio(
+                lyrics = finalLyrics,
+                baseVoiceId = baseVoiceId,
+                directionPrompt = directionPrompt,
+                genre = genre,
+                bpm = finalBpm,
+                vocalCue = finalCue
+            )
+
+            vocalResult.fold(
+                onSuccess = { generatedVocal ->
+                    // 4. Synthesize backing track & mix into master WAV
+                    _songGenState.value = SongGenState.MixingTrack
+                    val fileName = "song_${System.currentTimeMillis()}.wav"
+                    val mixResult = audioEngine.saveMixedSongWav(
+                        vocalRawBytes = generatedVocal.audioBytes,
+                        vocalMimeType = generatedVocal.mimeType,
+                        genre = genre,
+                        bpm = finalBpm,
+                        chords = finalChords,
+                        instrumentalMixLevel = mixLevel,
+                        fileName = fileName
+                    )
+
+                    mixResult.fold(
+                        onSuccess = { (songFile, durationMs) ->
+                            val cloudTitle = "[Lagu] $finalTitle".take(100)
+                            val take = VoiceoverTake(
+                                userId = currentUserId,
+                                title = cloudTitle,
+                                scriptText = finalLyrics.take(3000),
+                                voiceName = voiceName.take(60),
+                                voiceSourceType = sourceType.name,
+                                baseVoiceId = baseVoiceId,
+                                emotionPreset = "Lagu • ${genre.label}".take(40),
+                                pitch = pitchMultiplier.coerceIn(0.7, 1.4),
+                                speed = speedMultiplier.coerceIn(0.7, 1.5),
+                                durationMs = durationMs.coerceIn(0L, 3_600_000L),
+                                audioFileName = fileName
+                            )
+                            _voiceEffectSettings.value = VoiceEffectSettings()
+                            val saveResult = repository.saveVoiceoverTake(take)
+                            val savedTake = saveResult.getOrNull()?.let { docId ->
+                                take.copy(id = docId)
+                            } ?: take
+
+                            if (saveResult.isFailure) {
+                                _snackbarMessage.value = "Lagu siap diputar (cloud sync tertunda)."
+                            }
+
+                            _songGenState.value = SongGenState.Ready(
+                                take = savedTake,
+                                localFileName = fileName,
+                                lyrics = finalLyrics,
+                                genreLabel = genre.label,
+                                bpm = finalBpm,
+                                musicalKey = finalKey,
+                                chords = finalChords
+                            )
+
+                            audioEngine.playFile(
+                                audioKey = fileName,
+                                file = songFile,
+                                title = finalTitle,
+                                subtitle = "$voiceName • ${genre.label} (${finalBpm} BPM)",
+                                pitch = pitchMultiplier.toFloat().coerceIn(0.7f, 1.4f),
+                                speed = speedMultiplier.toFloat().coerceIn(0.7f, 1.5f),
+                                scope = viewModelScope
+                            )
+
+                            // Auto-generate full chord sheet from the generated song
+                            generateChordsForSong(
+                                localFileName = fileName,
+                                lyrics = finalLyrics,
+                                songTitle = finalTitle,
+                                genreLabel = genre.label,
+                                bpm = finalBpm,
+                                hintChords = finalChords
+                            )
+                        },
+                        onFailure = { err ->
+                            _songGenState.value = SongGenState.Error(
+                                err.localizedMessage ?: "Gagal memproses mixing musik & vokal."
+                            )
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    _songGenState.value = SongGenState.Error(
+                        err.localizedMessage ?: "Gagal menyintesis vokal lagu."
+                    )
+                }
+            )
+        }
+    }
+
+    // ---- 1. Noise Reducer & Voice Enhancer Methods ----
+
+    fun enhanceVoiceLabSample(context: Context) {
+        val current = _uploadedSample.value ?: return
+        if (_isEnhancingSample.value) return
+        viewModelScope.launch {
+            _isEnhancingSample.value = true
+            val result = AudioEnhancerAndTrimProcessor.enhanceSampleToWav(context, current.bytes, current.mimeType)
+            _isEnhancingSample.value = false
+            result.onSuccess { stats ->
+                val cleanName = current.fileName.substringBeforeLast('.') + "_jernih.wav"
+                _uploadedSample.value = UploadedAudioSample(
+                    bytes = stats.wavBytes,
+                    mimeType = "audio/wav",
+                    fileName = cleanName
+                )
+                _enhancedSampleNotice.value = "Noise berkurang ~${stats.estimatedNoiseReductionDb} dB • Vokal lebih jernih"
+                _cloneAnalysisState.value = CloneAnalysisState.Idle
+                _snackbarMessage.value = "Sampel suara dijernihkan! Siap dianalisis."
+            }.onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: "Gagal membersihkan noise sampel."
+            }
+        }
+    }
+
+    fun enhanceSongCustomSample(context: Context) {
+        val current = _songCustomSample.value ?: return
+        if (_isEnhancingSample.value) return
+        viewModelScope.launch {
+            _isEnhancingSample.value = true
+            val result = AudioEnhancerAndTrimProcessor.enhanceSampleToWav(context, current.bytes, current.mimeType)
+            _isEnhancingSample.value = false
+            result.onSuccess { stats ->
+                val cleanName = current.fileName.substringBeforeLast('.') + "_jernih.wav"
+                val cleaned = UploadedAudioSample(
+                    bytes = stats.wavBytes,
+                    mimeType = "audio/wav",
+                    fileName = cleanName
+                )
+                _songCustomSample.value = cleaned
+                _songSampleEnhancedNotice.value = "Noise berkurang ~${stats.estimatedNoiseReductionDb} dB • Siap nyanyi"
+                _snackbarMessage.value = "Sampel vokal lagu dijernihkan! Memperbarui analisis..."
+                analyzeSongSampleInternal(cleaned)
+            }.onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: "Gagal membersihkan noise sampel."
+            }
+        }
+    }
+
+    // ---- 2. Dubbing & Terjemahan AI Otomatis Methods ----
+
+    fun selectDubbingLanguage(lang: DubbingLanguage) {
+        _selectedDubbingLanguage.value = lang
+    }
+
+    fun translateScriptForDubbing() {
+        if (_isDubbingTranslating.value) return
+        val draft = _scriptText.value.trim()
+        if (draft.isEmpty()) {
+            _snackbarMessage.value = "Tulis naskah yang ingin didubbing terlebih dahulu."
+            return
+        }
+        val targetLang = _selectedDubbingLanguage.value
+        val emotionLabel = _selectedEmotion.value.label
+        viewModelScope.launch {
+            _isDubbingTranslating.value = true
+            val result = voiceAiService.translateScriptForDubbing(
+                sourceText = draft,
+                targetLanguage = targetLang,
+                emotionStyle = emotionLabel
+            ) { partial ->
+                _scriptText.value = partial.take(3000)
+            }
+            _isDubbingTranslating.value = false
+            result.onSuccess { translated ->
+                _scriptText.value = translated.take(3000)
+                _snackbarMessage.value = "Naskah diadaptasi ke bahasa ${targetLang.label} untuk dubbing!"
+            }.onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: "Gagal menerjemahkan naskah dubbing."
+            }
+        }
+    }
+
+    fun dubAudioFromUri(uri: Uri) {
+        if (_isDubbingTranslating.value) return
+        val targetLang = _selectedDubbingLanguage.value
+        val emotionLabel = _selectedEmotion.value.label
+        viewModelScope.launch {
+            _isDubbingTranslating.value = true
+            val sampleRes = audioEngine.readAudioFromUri(uri)
+            sampleRes.fold(
+                onSuccess = { sample ->
+                    val dubRes = voiceAiService.transcribeAndTranslateAudioForDubbing(
+                        audioBytes = sample.bytes,
+                        mimeType = sample.mimeType,
+                        targetLanguage = targetLang,
+                        emotionStyle = emotionLabel
+                    )
+                    _isDubbingTranslating.value = false
+                    dubRes.onSuccess { dub ->
+                        if (dub.translatedDubScript.isNotBlank()) {
+                            _scriptText.value = dub.translatedDubScript.take(3000)
+                        }
+                        _takeTitle.value = "Dubbing ${targetLang.label}: ${sample.fileName.substringBeforeLast('.')}".take(100)
+                        val matchingTemplate = StudioCatalog.templateVoices
+                            .firstOrNull { it.baseVoiceId == dub.baseVoiceId }
+                            ?: StudioCatalog.templateVoices.first()
+                        _selectedVoice.value = SelectedVoice.Template(
+                            matchingTemplate.copy(
+                                displayName = "Dub • ${matchingTemplate.displayName}",
+                                vocalCharacter = dub.vocalCharacter,
+                                directionPrompt = dub.directionPrompt
+                            )
+                        )
+                        _snackbarMessage.value = "Audio ditranskrip & didubbing ke ${targetLang.label}! Tekan Generate Voice Over."
+                    }.onFailure { err ->
+                        _snackbarMessage.value = err.localizedMessage ?: "Gagal memproses dubbing audio."
+                    }
+                },
+                onFailure = { err ->
+                    _isDubbingTranslating.value = false
+                    _snackbarMessage.value = err.localizedMessage ?: "Gagal membaca file audio untuk dubbing."
+                }
+            )
+        }
+    }
+
+    // ---- 3. Duet & Multi-Speaker Methods ----
+
+    fun setDuetMode(mode: DuetMode) {
+        _duetMode.value = mode
+        if (_duetGenState.value is DuetGenState.Error) _duetGenState.value = DuetGenState.Idle
+    }
+
+    fun selectDuetSpeakerA(voice: SelectedVoice) {
+        _duetSpeakerA.value = voice
+    }
+
+    fun selectDuetSpeakerB(voice: SelectedVoice) {
+        _duetSpeakerB.value = voice
+    }
+
+    fun swapDuetSpeakers() {
+        val a = _duetSpeakerA.value
+        val b = _duetSpeakerB.value
+        _duetSpeakerA.value = b
+        _duetSpeakerB.value = a
+    }
+
+    fun updateDuetTitle(title: String) {
+        _duetTitle.value = title.take(90)
+    }
+
+    fun updateDuetTopic(topic: String) {
+        _duetTopicDraft.value = topic.take(400)
+    }
+
+    fun selectDuetSongGenre(genre: SongGenrePreset) {
+        _duetSongGenre.value = genre
+        _duetSongBpm.value = genre.defaultBpm
+        _duetSongChords.value = genre.defaultChords
+    }
+
+    fun updateDuetInstrumentalMix(mix: Float) {
+        _duetInstrumentalMix.value = mix.coerceIn(0f, 1f)
+    }
+
+    fun addDuetTurn() {
+        val nextSpeaker = if (_duetTurns.value.lastOrNull()?.speaker == SpeakerSlot.A) SpeakerSlot.B else SpeakerSlot.A
+        _duetTurns.value = _duetTurns.value + DuetTurnLine(
+            id = "turn_${System.currentTimeMillis()}_${_duetTurns.value.size}",
+            speaker = nextSpeaker,
+            text = ""
+        )
+    }
+
+    fun toggleDuetTurnSpeaker(turnId: String) {
+        _duetTurns.value = _duetTurns.value.map { turn ->
+            if (turn.id == turnId) {
+                turn.copy(speaker = if (turn.speaker == SpeakerSlot.A) SpeakerSlot.B else SpeakerSlot.A)
+            } else {
+                turn
+            }
+        }
+    }
+
+    fun updateDuetTurnText(turnId: String, text: String) {
+        _duetTurns.value = _duetTurns.value.map { turn ->
+            if (turn.id == turnId) turn.copy(text = text.take(500)) else turn
+        }
+    }
+
+    fun removeDuetTurn(turnId: String) {
+        if (_duetTurns.value.size <= 1) return
+        _duetTurns.value = _duetTurns.value.filterNot { it.id == turnId }
+    }
+
+    fun composeDuetWithAi() {
+        if (_isComposingDuet.value) return
+        val topic = _duetTopicDraft.value.trim()
+        if (topic.isEmpty()) {
+            _snackbarMessage.value = "Tulis topik dialog atau tema lagu duet terlebih dahulu."
+            return
+        }
+        viewModelScope.launch {
+            _isComposingDuet.value = true
+            val result = voiceAiService.composeDuetPlan(
+                topic = topic,
+                mode = _duetMode.value,
+                speakerAName = _duetSpeakerA.value.displayName,
+                speakerBName = _duetSpeakerB.value.displayName,
+                genre = _duetSongGenre.value
+            )
+            _isComposingDuet.value = false
+            result.onSuccess { plan ->
+                _duetTitle.value = plan.title
+                _duetTurns.value = plan.turns
+                _duetSongBpm.value = plan.bpm
+                _duetSongChords.value = plan.chordProgression
+                _snackbarMessage.value = "Naskah duet '${plan.title}' (${plan.turns.size} bagian) siap!"
+            }.onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: "Gagal membuat naskah duet."
+            }
+        }
+    }
+
+    fun generateDuetAudio() {
+        if (_duetGenState.value is DuetGenState.Generating) return
+        val validTurns = _duetTurns.value.filter { it.text.isNotBlank() }
+        if (validTurns.isEmpty()) {
+            _duetGenState.value = DuetGenState.Error("Tambahkan minimal 1 baris dialog atau lirik duet.")
+            return
+        }
+        val mode = _duetMode.value
+        val speakerA = _duetSpeakerA.value
+        val speakerB = _duetSpeakerB.value
+        val genre = _duetSongGenre.value
+        val bpm = _duetSongBpm.value
+        val chords = _duetSongChords.value
+        val mixLevel = _duetInstrumentalMix.value
+        val rawTitle = _duetTitle.value.trim().ifEmpty {
+            if (mode == DuetMode.SONG_DUET) "Lagu Duet" else "Dialog Duet"
+        }
+
+        viewModelScope.launch {
+            val audioSegments = mutableListOf<Pair<ByteArray, String>>()
+            validTurns.forEachIndexed { idx, turn ->
+                val voice = if (turn.speaker == SpeakerSlot.A) speakerA else speakerB
+                _duetGenState.value = DuetGenState.Generating(
+                    currentTurn = idx + 1,
+                    totalTurns = validTurns.size,
+                    statusLabel = "Merekam suara ${voice.displayName} (${idx + 1}/${validTurns.size})..."
+                )
+                val segResult = if (mode == DuetMode.SONG_DUET) {
+                    voiceAiService.generateSingingVocalAudio(
+                        lyrics = turn.text,
+                        baseVoiceId = voice.baseVoiceId,
+                        directionPrompt = voice.directionPrompt,
+                        genre = genre,
+                        bpm = bpm,
+                        vocalCue = genre.musicalDirection
+                    )
+                } else {
+                    voiceAiService.generateVoiceoverAudio(
+                        scriptText = turn.text,
+                        baseVoiceId = voice.baseVoiceId,
+                        directionPrompt = voice.directionPrompt,
+                        emotionInstruction = "natural conversational duet dialogue"
+                    )
+                }
+                segResult.fold(
+                    onSuccess = { audio ->
+                        audioSegments.add(audio.audioBytes to audio.mimeType)
+                    },
+                    onFailure = { err ->
+                        _duetGenState.value = DuetGenState.Error(
+                            err.localizedMessage ?: "Gagal merender suara ${voice.displayName} pada baris ${idx + 1}."
+                        )
+                        return@launch
+                    }
+                )
+            }
+
+            _duetGenState.value = DuetGenState.Generating(
+                currentTurn = validTurns.size,
+                totalTurns = validTurns.size,
+                statusLabel = if (mode == DuetMode.SONG_DUET) {
+                    "Menggabungkan vokal duet + beat musik..."
+                } else {
+                    "Menggabungkan percakapan duet..."
+                }
+            )
+
+            val fileName = "duet_${System.currentTimeMillis()}.wav"
+            val saveRes = audioEngine.saveDuetAudioAsWav(
+                segments = audioSegments,
+                pauseMs = if (mode == DuetMode.SONG_DUET) 180 else 280,
+                fileName = fileName,
+                songGenre = if (mode == DuetMode.SONG_DUET) genre else null,
+                songBpm = bpm,
+                songChords = chords,
+                instrumentalMixLevel = mixLevel
+            )
+
+            saveRes.fold(
+                onSuccess = { (file, durationMs) ->
+                    val prefix = if (mode == DuetMode.SONG_DUET) "[Lagu Duet]" else "[Duet]"
+                    val combinedScript = validTurns.joinToString("\n") { t ->
+                        val name = if (t.speaker == SpeakerSlot.A) speakerA.displayName else speakerB.displayName
+                        "$name: ${t.text}"
+                    }
+                    val take = VoiceoverTake(
+                        userId = currentUserId,
+                        title = "$prefix $rawTitle".take(100),
+                        scriptText = combinedScript.take(3000),
+                        voiceName = "${speakerA.displayName} & ${speakerB.displayName}".take(60),
+                        voiceSourceType = if (speakerA.sourceType == VoiceSourceType.CLONED || speakerB.sourceType == VoiceSourceType.CLONED) {
+                            VoiceSourceType.CLONED.name
+                        } else {
+                            VoiceSourceType.TEMPLATE.name
+                        },
+                        baseVoiceId = speakerA.baseVoiceId,
+                        emotionPreset = if (mode == DuetMode.SONG_DUET) "Lagu • ${genre.label}".take(40) else "Duet Dialog",
+                        pitch = 1.0,
+                        speed = 1.0,
+                        durationMs = durationMs.coerceIn(0L, 3_600_000L),
+                        audioFileName = fileName
+                    )
+                    _voiceEffectSettings.value = VoiceEffectSettings()
+                    val cloudRes = repository.saveVoiceoverTake(take)
+                    val savedTake = cloudRes.getOrNull()?.let { take.copy(id = it) } ?: take
+                    _duetGenState.value = DuetGenState.Ready(savedTake, fileName, validTurns.size)
+
+                    audioEngine.playFile(
+                        audioKey = fileName,
+                        file = file,
+                        title = rawTitle,
+                        subtitle = "${speakerA.displayName} × ${speakerB.displayName}",
+                        pitch = 1.0f,
+                        speed = 1.0f,
+                        scope = viewModelScope
+                    )
+                },
+                onFailure = { err ->
+                    _duetGenState.value = DuetGenState.Error(
+                        err.localizedMessage ?: "Gagal menggabungkan audio duet."
+                    )
+                }
+            )
+        }
+    }
+
+    // ---- 4. Audio Trimmer & Multi-Format Export (WAV / M4A) Methods ----
+
+    fun openTrimAndExportSheet(fileName: String, title: String, takeId: String? = null) {
+        viewModelScope.launch {
+            val useFx = shouldUseEffectsForFile(fileName)
+            val file = audioEngine.getEffectiveFile(fileName, useFx)
+            if (!file.exists() || file.length() <= 44L) {
+                _snackbarMessage.value = "Putar audio terlebih dahulu agar file lokal siap dipotong/ekspor."
+                return@launch
+            }
+            val bytes = file.readBytes()
+            val (samples, sr) = AudioEnhancerAndTrimProcessor.decodeWavBytesToMonoFloat(bytes)
+            val durationMs = ((samples.size.toLong() * 1000L) / sr.coerceAtLeast(8_000)).coerceAtLeast(500L)
+            val waveform = audioEngine.extractWaveformFromWavBytes(bytes, 44)
+            _trimExportTarget.value = TrimExportTarget(
+                fileName = fileName,
+                title = title,
+                durationMs = durationMs,
+                waveform = waveform,
+                takeId = takeId
+            )
+        }
+    }
+
+    fun closeTrimAndExportSheet() {
+        _trimExportTarget.value = null
+    }
+
+    fun applyTrimToAudio(startMs: Long, endMs: Long) {
+        val target = _trimExportTarget.value ?: return
+        if (_isTrimOrExportBusy.value) return
+        val useFx = shouldUseEffectsForFile(target.fileName)
+        viewModelScope.launch {
+            _isTrimOrExportBusy.value = true
+            val res = audioEngine.trimTakeWavFile(
+                sourceFileName = target.fileName,
+                outputFileName = target.fileName,
+                startMs = startMs,
+                endMs = endMs,
+                useFxSource = useFx
+            )
+            _isTrimOrExportBusy.value = false
+            res.onSuccess { (trimmedFile, newDurationMs) ->
+                _voiceEffectSettings.value = VoiceEffectSettings()
+                val newWaveform = audioEngine.extractWaveformFromFile(trimmedFile, 44)
+                _trimExportTarget.value = target.copy(
+                    durationMs = newDurationMs,
+                    waveform = newWaveform
+                )
+                if (playbackState.value.activeAudioKey == target.fileName) {
+                    audioEngine.reloadActiveAudioFile(
+                        audioKey = target.fileName,
+                        file = trimmedFile,
+                        scope = viewModelScope,
+                        forcePlay = true
+                    )
+                }
+                _snackbarMessage.value = "Audio dipotong menjadi ${((newDurationMs / 1000.0)).let { String.format(java.util.Locale.US, "%.1f dtk", it) }}!"
+            }.onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: "Gagal memotong audio."
+            }
+        }
+    }
+
+    fun exportAudioWithFormat(
+        fileName: String,
+        title: String,
+        format: ExportAudioFormat,
+        onNeedDocumentPicker: (suggestedName: String) -> Unit
+    ) {
+        if (_isTrimOrExportBusy.value) return
+        val useFx = shouldUseEffectsForFile(fileName)
+        viewModelScope.launch {
+            _isTrimOrExportBusy.value = true
+            val result = audioEngine.saveAudioToDownloads(
+                fileName = fileName,
+                displayTitle = title,
+                useFx = useFx,
+                format = format
+            )
+            _isTrimOrExportBusy.value = false
+            result.onSuccess { savedPath ->
+                _snackbarMessage.value = "Disimpan (${format.name}) ke $savedPath"
+            }.onFailure { err ->
+                if (err is UnsupportedOperationException && err.message == "SAF_REQUIRED") {
+                    onNeedDocumentPicker(audioEngine.buildDownloadFileName(title, format))
+                } else {
+                    _snackbarMessage.value = err.localizedMessage ?: "Gagal mengekspor audio ${format.name}."
+                }
+            }
+        }
+    }
+
+    fun shareAudioWithFormat(
+        fileName: String,
+        title: String,
+        format: ExportAudioFormat,
+        onShareIntentReady: (Intent) -> Unit
+    ) {
+        if (_isTrimOrExportBusy.value) return
+        val useFx = shouldUseEffectsForFile(fileName)
+        viewModelScope.launch {
+            _isTrimOrExportBusy.value = true
+            val fileRes = audioEngine.prepareExportFile(fileName, format, useFx)
+            _isTrimOrExportBusy.value = false
+            fileRes.onSuccess { file ->
+                val intent = audioEngine.buildShareAudioIntent(file, title, format.mimeType)
+                if (intent != null) onShareIntentReady(intent)
+            }.onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: "Gagal menyiapkan file ${format.name} untuk dibagikan."
+            }
+        }
+    }
+
+    // ---- 5. Auto Generate Chord dari Lagu ----
+
+    fun generateChordsForSong(
+        localFileName: String?,
+        lyrics: String,
+        songTitle: String,
+        genreLabel: String,
+        bpm: Int,
+        hintChords: List<String>
+    ) {
+        chordGenJob?.cancel()
+        chordGenJob = viewModelScope.launch {
+            _chordGenState.value = ChordGenState.Generating
+            val audioBytes = withContext(Dispatchers.IO) {
+                if (!localFileName.isNullOrBlank()) {
+                    val file = audioEngine.getTakeFile(localFileName)
+                    if (file.exists() && file.length() in 45..(17 * 1024 * 1024)) {
+                        file.readBytes()
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+            }
+            val res = voiceAiService.generateChordsFromSong(
+                audioBytes = audioBytes,
+                lyrics = lyrics,
+                songTitle = songTitle,
+                genreLabel = genreLabel,
+                bpm = bpm,
+                hintChords = hintChords
+            )
+            res.onSuccess { sheet ->
+                _chordGenState.value = ChordGenState.Ready(sheet)
+            }.onFailure { err ->
+                if (err !is CancellationException) {
+                    _chordGenState.value = ChordGenState.Error(
+                        err.localizedMessage ?: "Gagal mengekstrak chord dari lagu."
+                    )
+                }
+            }
+        }
+    }
+
+    fun generateChordsForLibraryTake(take: VoiceoverTake) {
+        _chordSheetModalVisible.value = true
+        val cleanTitle = take.title
+            .removePrefix("[Lagu Duet]")
+            .removePrefix("[Lagu]")
+            .trim()
+            .ifBlank { take.title }
+        val genreLabel = take.emotionPreset.removePrefix("Lagu • ").trim().ifBlank { "Pop Akustik" }
+        val genre = StudioCatalog.songGenrePresets.firstOrNull {
+            it.label.equals(genreLabel, ignoreCase = true)
+        } ?: StudioCatalog.songGenrePresets.first()
+        generateChordsForSong(
+            localFileName = take.audioFileName.ifBlank { null },
+            lyrics = take.scriptText,
+            songTitle = cleanTitle,
+            genreLabel = genre.label,
+            bpm = genre.defaultBpm,
+            hintChords = genre.defaultChords
+        )
+    }
+
+    fun closeChordSheetModal() {
+        _chordSheetModalVisible.value = false
+    }
+
+    fun auditionSingleChord(chordSymbol: String) {
+        viewModelScope.launch {
+            val wav = withContext(Dispatchers.Default) {
+                SongAudioMixer.generateSingleChordWavBytes(chordSymbol)
+            }
+            val notes = SongAudioMixer.formatChordNotes(chordSymbol)
+            audioEngine.playWavBytesPreview(
+                wavBytes = wav,
+                previewKey = "chord_single_$chordSymbol",
+                title = "Chord $chordSymbol",
+                subtitle = "Nada: $notes",
+                scope = viewModelScope
+            )
+        }
+    }
+
+    fun auditionChordProgression(sheet: GeneratedChordSheet) {
+        viewModelScope.launch {
+            val genre = _songSelectedGenre.value
+            val wav = withContext(Dispatchers.Default) {
+                SongAudioMixer.generateChordProgressionWavBytes(
+                    chords = sheet.progression,
+                    bpm = sheet.bpm,
+                    genre = genre
+                )
+            }
+            audioEngine.playWavBytesPreview(
+                wavBytes = wav,
+                previewKey = "chord_prog_${sheet.songTitle.hashCode()}",
+                title = "Progresi Chord: ${sheet.songTitle}",
+                subtitle = "${sheet.musicalKey} • ${sheet.progression.joinToString(" - ")} (${sheet.bpm} BPM)",
+                scope = viewModelScope
+            )
+        }
+    }
+
+    fun formatChordSheetText(sheet: GeneratedChordSheet): String = buildString {
+        appendLine("Judul: ${sheet.songTitle}")
+        appendLine("Nada Dasar: ${sheet.musicalKey} | Tempo: ${sheet.bpm} BPM | Capo: Fret ${sheet.capoFret}")
+        appendLine("Pola Genjrengan: ${sheet.strummingPattern}")
+        appendLine("Progresi Utama: ${sheet.progression.joinToString(" - ")}")
+        appendLine()
+        sheet.sections.forEach { sec ->
+            appendLine("[${sec.sectionName}] (${sec.chords.joinToString(" - ")})")
+            if (sec.lyricWithChords.isNotBlank()) {
+                appendLine(sec.lyricWithChords)
+            }
+            appendLine()
+        }
+        if (sheet.voicings.isNotEmpty()) {
+            appendLine("Panduan Voicing:")
+            sheet.voicings.forEach { v ->
+                appendLine("- ${v.chord}: Gitar [${v.guitarFrets}] | Piano [${v.pianoNotes}]")
+            }
+        }
+    }
+
+    fun notifyMessage(message: String) {
+        _snackbarMessage.value = message
     }
 
     override fun onCleared() {

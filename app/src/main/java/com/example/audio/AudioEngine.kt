@@ -17,6 +17,9 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.content.FileProvider
+import com.example.data.model.ExportAudioFormat
+import com.example.data.model.SongGenrePreset
+import com.example.data.model.VoiceEffectSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -84,6 +87,119 @@ class AudioEngine(private val appContext: Context) {
 
     fun getTakeFile(fileName: String): File = File(voiceoversDir, fileName)
 
+    fun getProcessedTakeFile(fileName: String): File = File(voiceoversDir, "fx_$fileName")
+
+    fun getEffectiveFile(fileName: String, useFx: Boolean): File {
+        if (useFx) {
+            val fxFile = getProcessedTakeFile(fileName)
+            if (fxFile.exists() && fxFile.length() > 44L) {
+                return fxFile
+            }
+        }
+        return getTakeFile(fileName)
+    }
+
+    suspend fun applyEffectsToTake(
+        fileName: String,
+        settings: VoiceEffectSettings
+    ): Result<Pair<File, Long>> {
+        val dryFile = getTakeFile(fileName)
+        if (!dryFile.exists() || dryFile.length() <= 44L) {
+            return Result.failure(IllegalStateException("File audio asli tidak ditemukan."))
+        }
+        val fxFile = getProcessedTakeFile(fileName)
+        if (settings.isDefault) {
+            if (fxFile.exists()) {
+                try {
+                    fxFile.delete()
+                } catch (_: Exception) {
+                }
+            }
+            val durationMs = estimateWavDurationMs(dryFile.readBytes())
+            return Result.success(dryFile to durationMs)
+        }
+        return AudioEffectProcessor.processWavFile(dryFile, fxFile, settings).map { durationMs ->
+            fxFile to durationMs
+        }
+    }
+
+    fun reloadActiveAudioFile(
+        audioKey: String,
+        file: File,
+        scope: CoroutineScope,
+        forcePlay: Boolean = false
+    ) {
+        if (!file.exists()) return
+        val current = _playbackState.value
+        if (current.activeAudioKey != audioKey) return
+
+        val shouldPlay = forcePlay || current.isPlaying
+        val prevTitle = current.title
+        val prevSubtitle = current.subtitle
+        val prevPitch = current.pitch
+        val prevSpeed = current.speed
+        val waveform = extractWaveformFromFile(file)
+
+        progressJob?.cancel()
+        progressJob = null
+        try {
+            mediaPlayer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            mediaPlayer?.release()
+        } catch (_: Exception) {
+        }
+        mediaPlayer = null
+
+        try {
+            val player = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                setDataSource(file.absolutePath)
+                prepare()
+                playbackParams = PlaybackParams()
+                    .setPitch(prevPitch.coerceIn(0.7f, 1.4f))
+                    .setSpeed(prevSpeed.coerceIn(0.7f, 1.5f))
+                if (!shouldPlay && isPlaying) {
+                    pause()
+                }
+                setOnCompletionListener {
+                    progressJob?.cancel()
+                    _playbackState.value = _playbackState.value.copy(
+                        isPlaying = false,
+                        positionMs = 0
+                    )
+                }
+                if (shouldPlay) {
+                    start()
+                }
+            }
+            mediaPlayer = player
+            _playbackState.value = PlaybackState(
+                activeAudioKey = audioKey,
+                title = prevTitle,
+                subtitle = prevSubtitle,
+                isPlaying = shouldPlay,
+                positionMs = 0,
+                durationMs = player.duration.coerceAtLeast(1),
+                pitch = prevPitch,
+                speed = prevSpeed,
+                waveform = waveform
+            )
+            if (shouldPlay) {
+                startProgressTicker(scope)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to reload audio file with FX", e)
+            stopPlayback()
+        }
+    }
+
     fun saveGeneratedAudioAsWav(
         rawBytes: ByteArray,
         mimeType: String,
@@ -113,6 +229,120 @@ class AudioEngine(private val appContext: Context) {
 
         val durationMs = estimateWavDurationMs(wavBytes)
         return targetFile to durationMs
+    }
+
+    suspend fun saveMixedSongWav(
+        vocalRawBytes: ByteArray,
+        vocalMimeType: String,
+        genre: SongGenrePreset,
+        bpm: Int,
+        chords: List<String>,
+        instrumentalMixLevel: Float,
+        fileName: String
+    ): Result<Pair<File, Long>> {
+        val targetFile = getTakeFile(fileName)
+        return SongAudioMixer.mixVocalWithInstrumentalToFile(
+            vocalRawBytes = vocalRawBytes,
+            vocalMimeType = vocalMimeType,
+            genre = genre,
+            bpm = bpm,
+            chords = chords,
+            instrumentalMixLevel = instrumentalMixLevel,
+            outputFile = targetFile
+        ).map { durationMs ->
+            targetFile to durationMs
+        }
+    }
+
+    suspend fun playWavBytesPreview(
+        wavBytes: ByteArray,
+        previewKey: String,
+        title: String,
+        subtitle: String,
+        scope: CoroutineScope
+    ) {
+        val tempFile = withContext(Dispatchers.IO) {
+            File(appContext.cacheDir, "chord_preview_${previewKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.wav").apply {
+                FileOutputStream(this).use { it.write(wavBytes) }
+            }
+        }
+        playFile(
+            audioKey = previewKey,
+            file = tempFile,
+            title = title,
+            subtitle = subtitle,
+            pitch = 1.0f,
+            speed = 1.0f,
+            scope = scope
+        )
+    }
+
+    suspend fun saveDuetAudioAsWav(
+        segments: List<Pair<ByteArray, String>>,
+        pauseMs: Int,
+        fileName: String,
+        songGenre: SongGenrePreset? = null,
+        songBpm: Int = 104,
+        songChords: List<String> = emptyList(),
+        instrumentalMixLevel: Float = 0.65f
+    ): Result<Pair<File, Long>> = withContext(Dispatchers.Default) {
+        try {
+            val combinedWav = AudioEnhancerAndTrimProcessor.concatenateSegmentsToWavBytes(
+                segments = segments,
+                pauseMs = pauseMs,
+                targetSampleRate = TTS_DEFAULT_SAMPLE_RATE
+            )
+            val targetFile = getTakeFile(fileName)
+            if (songGenre != null) {
+                SongAudioMixer.mixVocalWithInstrumentalToFile(
+                    vocalRawBytes = combinedWav,
+                    vocalMimeType = "audio/wav",
+                    genre = songGenre,
+                    bpm = songBpm,
+                    chords = songChords.ifEmpty { songGenre.defaultChords },
+                    instrumentalMixLevel = instrumentalMixLevel,
+                    outputFile = targetFile
+                ).map { durationMs -> targetFile to durationMs }
+            } else {
+                FileOutputStream(targetFile).use { it.write(combinedWav) }
+                val durationMs = estimateWavDurationMs(combinedWav)
+                Result.success(targetFile to durationMs)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun trimTakeWavFile(
+        sourceFileName: String,
+        outputFileName: String,
+        startMs: Long,
+        endMs: Long,
+        useFxSource: Boolean
+    ): Result<Pair<File, Long>> {
+        val sourceFile = getEffectiveFile(sourceFileName, useFxSource)
+        val tempOrTarget = if (sourceFileName == outputFileName) {
+            File(voiceoversDir, "trim_tmp_${System.currentTimeMillis()}.wav")
+        } else {
+            getTakeFile(outputFileName)
+        }
+        return AudioEnhancerAndTrimProcessor.trimWavFile(
+            sourceFile = sourceFile,
+            destinationFile = tempOrTarget,
+            startMs = startMs,
+            endMs = endMs
+        ).map { durationMs ->
+            val finalFile = getTakeFile(outputFileName)
+            if (tempOrTarget.absolutePath != finalFile.absolutePath) {
+                if (finalFile.exists()) finalFile.delete()
+                tempOrTarget.renameTo(finalFile)
+            }
+            val oldFx = getProcessedTakeFile(outputFileName)
+            if (oldFx.exists()) oldFx.delete()
+            finalFile to durationMs
+        }
     }
 
     fun extractWaveformFromFile(file: File, barCount: Int = 44): List<Float> {
@@ -445,19 +675,40 @@ class AudioEngine(private val appContext: Context) {
         }
     }
 
-    fun buildShareAudioIntent(file: File, title: String): Intent? {
+    fun buildShareAudioIntent(file: File, title: String, mimeType: String = "audio/wav"): Intent? {
         if (!file.exists()) return null
         val authority = "${appContext.packageName}.fileprovider"
         val uri = FileProvider.getUriForFile(appContext, authority, file)
         return Intent(Intent.ACTION_SEND).apply {
-            type = "audio/wav"
+            type = mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, title)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }
 
-    fun buildDownloadFileName(displayTitle: String): String {
+    suspend fun prepareExportFile(
+        fileName: String,
+        format: ExportAudioFormat,
+        useFx: Boolean
+    ): Result<File> = withContext(Dispatchers.Default) {
+        val sourceWav = getEffectiveFile(fileName, useFx)
+        if (!sourceWav.exists() || sourceWav.length() <= 44L) {
+            return@withContext Result.failure(
+                IllegalStateException("File audio belum tersedia di perangkat.")
+            )
+        }
+        if (format == ExportAudioFormat.WAV) {
+            return@withContext Result.success(sourceWav)
+        }
+        val m4aFile = File(appContext.cacheDir, "export_${fileName.removeSuffix(".wav")}.m4a")
+        AudioEnhancerAndTrimProcessor.encodeWavFileToM4a(sourceWav, m4aFile).map { m4aFile }
+    }
+
+    fun buildDownloadFileName(
+        displayTitle: String,
+        format: ExportAudioFormat = ExportAudioFormat.WAV
+    ): String {
         val sanitized = displayTitle
             .trim()
             .replace(Regex("[^A-Za-z0-9_\\- ]"), "")
@@ -466,28 +717,27 @@ class AudioEngine(private val appContext: Context) {
             .take(40)
             .ifEmpty { "voiceover" }
         val suffix = System.currentTimeMillis() % 100_000L
-        return "VoxStudio_${sanitized}_${suffix}.wav"
+        return "VoxStudio_${sanitized}_${suffix}.${format.extension}"
     }
 
     suspend fun saveAudioToDownloads(
         fileName: String,
-        displayTitle: String
+        displayTitle: String,
+        useFx: Boolean = false,
+        format: ExportAudioFormat = ExportAudioFormat.WAV
     ): Result<String> = withContext(Dispatchers.IO) {
-        val sourceFile = getTakeFile(fileName)
-        if (!sourceFile.exists() || sourceFile.length() <= 44L) {
-            return@withContext Result.failure(
-                IllegalStateException("File audio belum tersedia di perangkat.")
-            )
+        val exportFile = prepareExportFile(fileName, format, useFx).getOrElse {
+            return@withContext Result.failure(it)
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return@withContext Result.failure(UnsupportedOperationException("SAF_REQUIRED"))
         }
 
-        val targetName = buildDownloadFileName(displayTitle)
+        val targetName = buildDownloadFileName(displayTitle, format)
         val resolver = appContext.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, targetName)
-            put(MediaStore.Downloads.MIME_TYPE, "audio/wav")
+            put(MediaStore.Downloads.MIME_TYPE, format.mimeType)
             put(
                 MediaStore.Downloads.RELATIVE_PATH,
                 "${Environment.DIRECTORY_DOWNLOADS}/VoxStudio"
@@ -502,7 +752,7 @@ class AudioEngine(private val appContext: Context) {
                     IllegalStateException("Gagal membuat file di folder Download.")
                 )
             resolver.openOutputStream(insertedUri)?.use { out ->
-                sourceFile.inputStream().use { input ->
+                exportFile.inputStream().use { input ->
                     input.copyTo(out)
                 }
             } ?: return@withContext Result.failure(
@@ -523,24 +773,23 @@ class AudioEngine(private val appContext: Context) {
                 } catch (_: Exception) {
                 }
             }
-            Log.e(TAG, "Failed to export WAV to Downloads", e)
+            Log.e(TAG, "Failed to export audio to Downloads", e)
             Result.failure(e)
         }
     }
 
     suspend fun copyAudioToUri(
         fileName: String,
-        targetUri: Uri
+        targetUri: Uri,
+        useFx: Boolean = false,
+        format: ExportAudioFormat = ExportAudioFormat.WAV
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        val sourceFile = getTakeFile(fileName)
-        if (!sourceFile.exists() || sourceFile.length() <= 44L) {
-            return@withContext Result.failure(
-                IllegalStateException("File audio belum tersedia di perangkat.")
-            )
+        val exportFile = prepareExportFile(fileName, format, useFx).getOrElse {
+            return@withContext Result.failure(it)
         }
         try {
             appContext.contentResolver.openOutputStream(targetUri)?.use { out ->
-                sourceFile.inputStream().use { input ->
+                exportFile.inputStream().use { input ->
                     input.copyTo(out)
                 }
             } ?: return@withContext Result.failure(
@@ -550,7 +799,7 @@ class AudioEngine(private val appContext: Context) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to copy WAV to chosen URI", e)
+            Log.e(TAG, "Failed to copy audio to chosen URI", e)
             Result.failure(e)
         }
     }
@@ -560,6 +809,8 @@ class AudioEngine(private val appContext: Context) {
         try {
             val file = getTakeFile(fileName)
             if (file.exists()) file.delete()
+            val fxFile = getProcessedTakeFile(fileName)
+            if (fxFile.exists()) fxFile.delete()
         } catch (_: Exception) {
         }
     }

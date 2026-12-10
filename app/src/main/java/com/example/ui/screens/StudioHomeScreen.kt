@@ -33,10 +33,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.outlined.AddCircleOutline
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
@@ -83,6 +87,7 @@ import com.example.ui.components.LivePulseDot
 import com.example.ui.components.MasterPlayerCard
 import com.example.ui.components.SourceTypeBadge
 import com.example.ui.components.StudioAtmosphericBackground
+import com.example.ui.components.VoiceEffectStudioPanel
 import com.example.ui.components.formatTimecode
 import com.example.ui.viewmodel.DataUiState
 import com.example.ui.viewmodel.SelectedVoice
@@ -94,6 +99,7 @@ import java.util.Locale
 fun StudioHomeScreen(
     viewModel: StudioViewModel,
     onNavigateToVoiceLab: () -> Unit,
+    onOpenThemePicker: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -109,6 +115,18 @@ fun StudioHomeScreen(
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     val previewingVoiceId by viewModel.previewingVoiceId.collectAsStateWithLifecycle()
     val downloadingKey by viewModel.downloadingKey.collectAsStateWithLifecycle()
+    val voiceEffectSettings by viewModel.voiceEffectSettings.collectAsStateWithLifecycle()
+    val isProcessingEffects by viewModel.isProcessingEffects.collectAsStateWithLifecycle()
+    val selectedDubbingLang by viewModel.selectedDubbingLanguage.collectAsStateWithLifecycle()
+    val isDubbingTranslating by viewModel.isDubbingTranslating.collectAsStateWithLifecycle()
+
+    val dubAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.dubAudioFromUri(uri)
+        }
+    }
 
     var pendingSafSourceFile by remember { mutableStateOf<String?>(null) }
     val safDownloadLauncher = rememberLauncherForActivityResult(
@@ -182,26 +200,64 @@ fun StudioHomeScreen(
                             .fillMaxSize()
                             .padding(18.dp)
                     ) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(
-                                1.dp,
-                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
-                            )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                LivePulseDot(color = MaterialTheme.colorScheme.secondary)
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "LIVE AI STUDIO  •  WAV HD 24KHZ",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                    fontWeight = FontWeight.Bold
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
                                 )
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    LivePulseDot(color = MaterialTheme.colorScheme.secondary)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "LIVE AI STUDIO  •  WAV HD 24KHZ",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.90f),
+                                contentColor = MaterialTheme.colorScheme.primary,
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable(onClick = onOpenThemePicker)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("open_theme_picker_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Palette,
+                                        contentDescription = "Pilih tema tampilan",
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Tema",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
 
@@ -481,6 +537,126 @@ fun StudioHomeScreen(
                 }
             }
 
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Dubbing & Terjemahan AI Otomatis Panel
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)),
+                tonalElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.Translate,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
+                                Text(
+                                    text = "Dubbing & Terjemahan AI",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Adaptasi naskah atau file audio ke bahasa target",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        items(StudioCatalog.dubbingLanguages, key = { it.code }) { lang ->
+                            val selected = lang.code == selectedDubbingLang.code
+                            FilterChip(
+                                selected = selected,
+                                onClick = { viewModel.selectDubbingLanguage(lang) },
+                                label = { Text("${lang.label} (${lang.nativeLabel})") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    selectedBorderColor = MaterialTheme.colorScheme.secondary
+                                ),
+                                modifier = Modifier.testTag("dub_lang_${lang.code}")
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        FilledTonalButton(
+                            onClick = { viewModel.translateScriptForDubbing() },
+                            enabled = !isDubbingTranslating && scriptText.isNotBlank(),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .minimumInteractiveComponentSize()
+                                .testTag("dub_translate_button")
+                        ) {
+                            if (isDubbingTranslating) {
+                                CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Menerjemahkan...", maxLines = 1)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.Translate,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Terjemahkan", maxLines = 1)
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = { dubAudioLauncher.launch(arrayOf("audio/*")) },
+                            enabled = !isDubbingTranslating,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .minimumInteractiveComponentSize()
+                                .testTag("dub_audio_file_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.UploadFile,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Dubbing Audio", maxLines = 1)
+                        }
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(16.dp))
 
             // Emotion & Mastering Controls
@@ -710,7 +886,7 @@ fun StudioHomeScreen(
                                 Spacer(modifier = Modifier.height(12.dp))
 
                                 Row(
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Button(
@@ -748,11 +924,35 @@ fun StudioHomeScreen(
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
                                             text = if (isDownloadingLatest) "Menyimpan..." else "Download WAV",
-                                            fontWeight = FontWeight.Bold
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
                                         )
                                     }
 
-                                    OutlinedButton(
+                                    FilledTonalButton(
+                                        onClick = {
+                                            viewModel.openTrimAndExportSheet(
+                                                readyState.localFileName,
+                                                readyState.take.title,
+                                                readyState.take.id
+                                            )
+                                        },
+                                        shape = MaterialTheme.shapes.medium,
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("latest_trim_export_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.ContentCut,
+                                            contentDescription = "Potong atau ekspor M4A",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Potong/M4A", maxLines = 1)
+                                    }
+
+                                    IconButton(
                                         onClick = {
                                             val shareIntent = viewModel.buildShareIntent(
                                                 readyState.localFileName,
@@ -764,25 +964,62 @@ fun StudioHomeScreen(
                                                 )
                                             }
                                         },
-                                        shape = MaterialTheme.shapes.medium,
                                         modifier = Modifier
-                                            .height(48.dp)
+                                            .size(48.dp)
                                             .minimumInteractiveComponentSize()
                                             .testTag("latest_share_button")
                                     ) {
                                         Icon(
                                             imageVector = Icons.Filled.Share,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
+                                            contentDescription = "Bagikan Voice Over",
+                                            tint = MaterialTheme.colorScheme.primary
                                         )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Bagikan")
                                     }
                                 }
                             }
                         }
                     }
                 }
+            }
+
+            val activeEffectTarget = playbackState.activeAudioKey
+                ?: (generationState as? VoiceoverGenState.Ready)?.localFileName
+
+            if (activeEffectTarget != null) {
+                Spacer(modifier = Modifier.height(16.dp))
+                VoiceEffectStudioPanel(
+                    effectSettings = voiceEffectSettings,
+                    isProcessing = isProcessingEffects,
+                    onEffectChange = { reverb, pitchSemitones, echo ->
+                        viewModel.updateEffectDraft(
+                            reverb = reverb,
+                            pitchSemitones = pitchSemitones,
+                            echo = echo
+                        )
+                    },
+                    onCommitEffects = {
+                        viewModel.commitEffects(
+                            targetAudioKey = activeEffectTarget,
+                            autoPlay = playbackState.isPlaying
+                        )
+                    },
+                    onPresetSelected = { preset ->
+                        viewModel.applyEffectPreset(preset, targetAudioKey = activeEffectTarget)
+                    },
+                    onResetEffects = {
+                        viewModel.resetVoiceEffects(targetAudioKey = activeEffectTarget)
+                    },
+                    onPreviewWithEffects = {
+                        viewModel.commitEffects(targetAudioKey = activeEffectTarget, autoPlay = true)
+                    },
+                    onToggleStudioEnhancer = { clean, clarity ->
+                        viewModel.toggleStudioNoiseEnhance(
+                            noiseClean = clean,
+                            enhanceClarity = clarity,
+                            targetAudioKey = activeEffectTarget
+                        )
+                    }
+                )
             }
 
             if (playbackState.activeAudioKey != null) {
@@ -801,6 +1038,9 @@ fun StudioHomeScreen(
                         if (shareIntent != null) {
                             context.startActivity(Intent.createChooser(shareIntent, "Bagikan Audio Voice Over"))
                         }
+                    },
+                    onTrimExportClick = {
+                        viewModel.openTrimAndExportSheet(activeKey, playbackState.title)
                     }
                 )
             }
@@ -887,7 +1127,11 @@ private fun VoiceChoiceCard(
                         Text(
                             text = name.firstOrNull()?.uppercase() ?: "V",
                             style = MaterialTheme.typography.labelMedium,
-                            color = Color.White,
+                            color = if (isClone) {
+                                MaterialTheme.colorScheme.onSecondary
+                            } else {
+                                MaterialTheme.colorScheme.onPrimary
+                            },
                             fontWeight = FontWeight.Bold
                         )
                     }
