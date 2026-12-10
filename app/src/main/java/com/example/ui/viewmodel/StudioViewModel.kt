@@ -30,6 +30,7 @@ import com.example.data.model.VoiceProfile
 import com.example.data.model.VoiceSourceType
 import com.example.data.model.VoiceoverTake
 import com.example.data.repository.StudioRepository
+import com.example.ui.screens.TakeHistoryClassifier
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +44,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
+import kotlin.math.pow
 
 private const val TAG = "StudioViewModel"
 private const val STOP_TIMEOUT_MS = 5000L
@@ -138,6 +141,12 @@ sealed interface ChordGenState {
     data object Generating : ChordGenState
     data class Ready(val sheet: GeneratedChordSheet) : ChordGenState
     data class Error(val message: String) : ChordGenState
+}
+
+enum class StudioTargetTab {
+    VOICE_OVER,
+    SONG,
+    DUET
 }
 
 class StudioViewModel(
@@ -801,17 +810,150 @@ class StudioViewModel(
     }
 
     fun renameTake(take: VoiceoverTake, newTitle: String) {
+        updateTakeDetails(
+            take = take,
+            newTitle = newTitle,
+            newPitch = take.pitch.toFloat(),
+            newSpeed = take.speed.toFloat()
+        )
+    }
+
+    fun updateTakeDetails(
+        take: VoiceoverTake,
+        newTitle: String,
+        newPitch: Float,
+        newSpeed: Float
+    ) {
         val clean = newTitle.trim().take(100)
         if (clean.isEmpty()) return
+        val clampedPitch = newPitch.coerceIn(0.70f, 1.40f)
+        val clampedSpeed = newSpeed.coerceIn(0.70f, 1.50f)
+
+        if (playbackState.value.activeAudioKey == take.audioFileName) {
+            audioEngine.updatePlaybackTuning(clampedPitch, clampedSpeed)
+        }
+
         viewModelScope.launch {
             val result = repository.updateTakePlayback(
                 takeId = take.id,
                 title = clean,
-                pitch = take.pitch,
-                speed = take.speed
+                pitch = clampedPitch.toDouble(),
+                speed = clampedSpeed.toDouble()
             )
-            result.onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Gagal mengubah judul."
+            result.onSuccess {
+                _snackbarMessage.value = "Proyek '$clean' diperbarui."
+            }.onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: "Gagal memperbarui detail proyek."
+            }
+        }
+    }
+
+    fun loadTakeIntoStudio(take: VoiceoverTake): StudioTargetTab {
+        val savedProfiles = (voiceProfilesState.value as? DataUiState.Success<List<VoiceProfile>>)?.data.orEmpty()
+
+        fun resolveVoice(name: String, baseId: String, sourceType: String): SelectedVoice {
+            if (sourceType == VoiceSourceType.CLONED.name) {
+                val matchedProfile = savedProfiles.firstOrNull {
+                    it.name.equals(name, ignoreCase = true)
+                } ?: savedProfiles.firstOrNull {
+                    it.baseVoiceId == baseId
+                }
+                if (matchedProfile != null) {
+                    return SelectedVoice.Cloned(matchedProfile)
+                }
+            }
+            val matchedTemplate = StudioCatalog.templateVoices.firstOrNull {
+                it.baseVoiceId.equals(baseId, ignoreCase = true) ||
+                    it.displayName.equals(name, ignoreCase = true)
+            } ?: StudioCatalog.templateVoices.first()
+            return SelectedVoice.Template(matchedTemplate)
+        }
+
+        val isSong = TakeHistoryClassifier.isSongTake(take)
+        val isDuet = TakeHistoryClassifier.isDuetTake(take)
+
+        return when {
+            isDuet -> {
+                val cleanTitle = take.title
+                    .removePrefix("[Lagu Duet]")
+                    .removePrefix("[Duet]")
+                    .trim()
+                    .ifBlank { take.title }
+                _duetTitle.value = cleanTitle.take(100)
+                _duetMode.value = if (isSong) DuetMode.SONG_DUET else DuetMode.DIALOG
+                if (isSong) {
+                    val genreName = take.emotionPreset.removePrefix("Lagu • ").trim()
+                    val genre = StudioCatalog.songGenrePresets.firstOrNull {
+                        it.label.equals(genreName, ignoreCase = true)
+                    } ?: StudioCatalog.songGenrePresets.first()
+                    selectDuetSongGenre(genre)
+                }
+
+                val parsedLines = take.scriptText
+                    .lines()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                if (parsedLines.isNotEmpty()) {
+                    val speakerLabels = mutableListOf<String>()
+                    val turns = parsedLines.mapIndexed { idx, line ->
+                        val colonIdx = line.indexOf(':')
+                        val (speakerName, body) = if (colonIdx in 1..32) {
+                            line.substring(0, colonIdx).trim() to line.substring(colonIdx + 1).trim()
+                        } else {
+                            "" to line
+                        }
+                        if (speakerName.isNotEmpty() && !speakerLabels.contains(speakerName)) {
+                            speakerLabels.add(speakerName)
+                        }
+                        val slot = when {
+                            speakerName.isEmpty() -> if (idx % 2 == 0) SpeakerSlot.A else SpeakerSlot.B
+                            speakerLabels.indexOf(speakerName) % 2 == 0 -> SpeakerSlot.A
+                            else -> SpeakerSlot.B
+                        }
+                        DuetTurnLine(
+                            id = "loaded_${idx}_${System.currentTimeMillis() % 10000}",
+                            speaker = slot,
+                            text = body.ifEmpty { line }.take(500)
+                        )
+                    }
+                    _duetTurns.value = turns
+                }
+                _snackbarMessage.value = "Proyek duet '$cleanTitle' dimuat ke Duet Studio!"
+                StudioTargetTab.DUET
+            }
+
+            isSong -> {
+                val cleanTitle = take.title
+                    .removePrefix("[Lagu]")
+                    .trim()
+                    .ifBlank { take.title }
+                val genreName = take.emotionPreset.removePrefix("Lagu • ").trim()
+                val genre = StudioCatalog.songGenrePresets.firstOrNull {
+                    it.label.equals(genreName, ignoreCase = true)
+                } ?: StudioCatalog.songGenrePresets.first()
+                selectSongGenre(genre)
+                _songVoiceMode.value = SongVoiceSourceMode.TEMPLATE
+                _songSelectedVoice.value = resolveVoice(take.voiceName, take.baseVoiceId, take.voiceSourceType)
+                _songTitle.value = cleanTitle.take(80)
+                _songTopicOrLyrics.value = take.scriptText.take(1500)
+                _snackbarMessage.value = "Proyek lagu '$cleanTitle' dimuat ke Lagu AI!"
+                StudioTargetTab.SONG
+            }
+
+            else -> {
+                val resolvedVoice = resolveVoice(take.voiceName, take.baseVoiceId, take.voiceSourceType)
+                val emotion = StudioCatalog.emotionPresets.firstOrNull {
+                    it.id.equals(take.emotionPreset, ignoreCase = true) ||
+                        it.label.equals(take.emotionPreset, ignoreCase = true)
+                } ?: StudioCatalog.emotionPresets.first()
+                _selectedVoice.value = resolvedVoice
+                _selectedEmotion.value = emotion
+                _takeTitle.value = take.title.take(100)
+                _scriptText.value = take.scriptText.take(3000)
+                _pitch.value = take.pitch.toFloat().coerceIn(0.70f, 1.40f)
+                _speed.value = take.speed.toFloat().coerceIn(0.70f, 1.50f)
+                _snackbarMessage.value = "Proyek '${take.title}' dimuat ke Studio VO!"
+                StudioTargetTab.VOICE_OVER
             }
         }
     }
@@ -844,6 +986,8 @@ class StudioViewModel(
     fun updateEffectDraft(
         reverb: Float = _voiceEffectSettings.value.reverb,
         pitchSemitones: Float = _voiceEffectSettings.value.pitchSemitones,
+        pitchFineCents: Float = _voiceEffectSettings.value.pitchFineCents,
+        formantShift: Float = _voiceEffectSettings.value.formantShift,
         echo: Float = _voiceEffectSettings.value.echo,
         noiseClean: Boolean = _voiceEffectSettings.value.noiseClean,
         enhanceClarity: Boolean = _voiceEffectSettings.value.enhanceClarity
@@ -851,10 +995,56 @@ class StudioViewModel(
         _voiceEffectSettings.value = VoiceEffectSettings(
             reverb = reverb.coerceIn(0f, 1f),
             pitchSemitones = pitchSemitones.coerceIn(-6f, 6f),
+            pitchFineCents = pitchFineCents.coerceIn(-50f, 50f),
+            formantShift = formantShift.coerceIn(-6f, 6f),
             echo = echo.coerceIn(0f, 1f),
             noiseClean = noiseClean,
             enhanceClarity = enhanceClarity
         )
+    }
+
+    fun applyCloningTuningToActiveProfile(preferSongVoice: Boolean = false) {
+        val candidate = if (preferSongVoice) {
+            (_songSelectedVoice.value as? SelectedVoice.Cloned)
+                ?: (_selectedVoice.value as? SelectedVoice.Cloned)
+        } else {
+            (_selectedVoice.value as? SelectedVoice.Cloned)
+                ?: (_songSelectedVoice.value as? SelectedVoice.Cloned)
+        } ?: run {
+            _snackbarMessage.value = "Pilih profil suara kloning terlebih dahulu untuk menyimpan kalibrasi."
+            return
+        }
+
+        val fx = _voiceEffectSettings.value
+        val ratio = 2.0.pow(fx.totalPitchSemitones.toDouble() / 12.0)
+        val newPitch = (candidate.profile.pitch * ratio).coerceIn(0.70, 1.40)
+
+        viewModelScope.launch {
+            val result = repository.updateVoiceProfile(
+                profileId = candidate.profile.id,
+                name = candidate.profile.name,
+                pitch = newPitch,
+                speed = candidate.profile.speed
+            )
+            result.onSuccess {
+                val updatedProfile = candidate.profile.copy(pitch = newPitch)
+                if ((_selectedVoice.value as? SelectedVoice.Cloned)?.profile?.id == updatedProfile.id) {
+                    _selectedVoice.value = SelectedVoice.Cloned(updatedProfile)
+                    _pitch.value = newPitch.toFloat()
+                }
+                if ((_songSelectedVoice.value as? SelectedVoice.Cloned)?.profile?.id == updatedProfile.id) {
+                    _songSelectedVoice.value = SelectedVoice.Cloned(updatedProfile)
+                }
+                _snackbarMessage.value = String.format(
+                    Locale.US,
+                    "Kalibrasi pitch '%s' disimpan (%.2fx).",
+                    updatedProfile.name,
+                    newPitch
+                )
+            }.onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: "Gagal menyimpan kalibrasi profil kloning."
+            }
+        }
     }
 
     fun toggleStudioNoiseEnhance(
@@ -1001,7 +1191,6 @@ class StudioViewModel(
                         mimeType = audio.mimeType,
                         fileName = fileName
                     )
-                    Unit
                 }
             }
 

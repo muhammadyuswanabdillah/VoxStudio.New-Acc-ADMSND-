@@ -81,13 +81,20 @@ data class VoiceCloneAnalysis(
 data class VoiceEffectSettings(
     val reverb: Float = 0f,
     val pitchSemitones: Float = 0f,
+    val pitchFineCents: Float = 0f,
+    val formantShift: Float = 0f,
     val echo: Float = 0f,
     val noiseClean: Boolean = false,
     val enhanceClarity: Boolean = false
 ) {
+    val totalPitchSemitones: Float
+        get() = pitchSemitones + (pitchFineCents / 100f)
+
     val isDefault: Boolean
         get() = reverb <= 0.01f &&
             kotlin.math.abs(pitchSemitones) < 0.1f &&
+            kotlin.math.abs(pitchFineCents) < 1f &&
+            kotlin.math.abs(formantShift) < 0.1f &&
             echo <= 0.01f &&
             !noiseClean &&
             !enhanceClarity
@@ -95,6 +102,8 @@ data class VoiceEffectSettings(
     fun presetIdMatches(preset: VoiceEffectPreset): Boolean {
         return kotlin.math.abs(reverb - preset.settings.reverb) < 0.02f &&
             kotlin.math.abs(pitchSemitones - preset.settings.pitchSemitones) < 0.2f &&
+            kotlin.math.abs(pitchFineCents - preset.settings.pitchFineCents) < 2f &&
+            kotlin.math.abs(formantShift - preset.settings.formantShift) < 0.2f &&
             kotlin.math.abs(echo - preset.settings.echo) < 0.02f &&
             noiseClean == preset.settings.noiseClean &&
             enhanceClarity == preset.settings.enhanceClarity
@@ -313,12 +322,14 @@ object StudioCatalog {
 
     val voiceEffectPresets: List<VoiceEffectPreset> = listOf(
         VoiceEffectPreset("dry", "Asli", VoiceEffectSettings(reverb = 0f, pitchSemitones = 0f, echo = 0f)),
+        VoiceEffectPreset("clone_warm", "Clone Hangat", VoiceEffectSettings(reverb = 0.12f, pitchSemitones = -0.5f, pitchFineCents = -15f, formantShift = -2.2f, echo = 0f)),
+        VoiceEffectPreset("clone_bright", "Clone Cerah", VoiceEffectSettings(reverb = 0.14f, pitchSemitones = 0.5f, pitchFineCents = 15f, formantShift = 2.2f, echo = 0f)),
         VoiceEffectPreset("studio", "Studio Room", VoiceEffectSettings(reverb = 0.28f, pitchSemitones = 0f, echo = 0f)),
         VoiceEffectPreset("hall", "Aula / Hall", VoiceEffectSettings(reverb = 0.68f, pitchSemitones = 0f, echo = 0.15f)),
         VoiceEffectPreset("echo_radio", "Radio Echo", VoiceEffectSettings(reverb = 0.22f, pitchSemitones = 0f, echo = 0.55f)),
-        VoiceEffectPreset("deep_bass", "Deep Bass", VoiceEffectSettings(reverb = 0.35f, pitchSemitones = -4f, echo = 0.10f)),
-        VoiceEffectPreset("high_chip", "High Pitch", VoiceEffectSettings(reverb = 0.15f, pitchSemitones = 4.5f, echo = 0f)),
-        VoiceEffectPreset("scifi", "Arena Sci-Fi", VoiceEffectSettings(reverb = 0.55f, pitchSemitones = -2f, echo = 0.65f))
+        VoiceEffectPreset("deep_bass", "Deep Bass", VoiceEffectSettings(reverb = 0.35f, pitchSemitones = -4f, formantShift = -3.0f, echo = 0.10f)),
+        VoiceEffectPreset("high_chip", "High Pitch", VoiceEffectSettings(reverb = 0.15f, pitchSemitones = 4.5f, formantShift = 3.2f, echo = 0f)),
+        VoiceEffectPreset("scifi", "Arena Sci-Fi", VoiceEffectSettings(reverb = 0.55f, pitchSemitones = -2f, formantShift = -1.5f, echo = 0.65f))
     )
 
     val songGenrePresets: List<SongGenrePreset> = listOf(

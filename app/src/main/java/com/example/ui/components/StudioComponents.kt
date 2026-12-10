@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -644,12 +645,20 @@ fun MasterPlayerCard(
 fun VoiceEffectStudioPanel(
     effectSettings: VoiceEffectSettings,
     isProcessing: Boolean,
-    onEffectChange: (reverb: Float, pitchSemitones: Float, echo: Float) -> Unit,
+    onEffectChange: (
+        reverb: Float,
+        pitchSemitones: Float,
+        pitchFineCents: Float,
+        formantShift: Float,
+        echo: Float
+    ) -> Unit,
     onCommitEffects: () -> Unit,
     onPresetSelected: (VoiceEffectPreset) -> Unit,
     onResetEffects: () -> Unit,
     onPreviewWithEffects: () -> Unit,
     onToggleStudioEnhancer: ((noiseClean: Boolean, enhanceClarity: Boolean) -> Unit)? = null,
+    activeClonedVoiceName: String? = null,
+    onSaveTuningToClonedVoice: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val hasEffects = !effectSettings.isDefault
@@ -753,7 +762,7 @@ fun VoiceEffectStudioPanel(
                             }
                         }
                         Text(
-                            text = "Reverb, Pitch Shift & Echo untuk hasil audio",
+                            text = "Pitch granular, formant kloning, reverb & echo",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -869,6 +878,275 @@ fun VoiceEffectStudioPanel(
                 Spacer(modifier = Modifier.height(12.dp))
             }
 
+            // Voice Cloning Fine-Tuning Console: Granular Pitch (Semitones + Cents) & Formant Shift
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("fx_cloning_tuning_section")
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.RecordVoiceOver,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Fine-Tuning Kloning Vokal",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        if (!activeClonedVoiceName.isNullOrBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                shape = RoundedCornerShape(50)
+                            ) {
+                                Text(
+                                    text = "Kloning: $activeClonedVoiceName",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    val pitchText = if (abs(effectSettings.pitchSemitones) < 0.05f) {
+                        "0.0 st"
+                    } else {
+                        String.format(Locale.US, "%+.1f st", effectSettings.pitchSemitones)
+                    }
+                    EffectFilterSliderRow(
+                        icon = Icons.Filled.Tune,
+                        label = "Pitch Kasar (Semitone)",
+                        valueLabel = pitchText,
+                        value = effectSettings.pitchSemitones,
+                        valueRange = -6f..6f,
+                        accentColor = MaterialTheme.colorScheme.primary,
+                        badgeContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        badgeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        onValueChange = { newVal ->
+                            onEffectChange(
+                                effectSettings.reverb,
+                                newVal,
+                                effectSettings.pitchFineCents,
+                                effectSettings.formantShift,
+                                effectSettings.echo
+                            )
+                        },
+                        onValueChangeFinished = onCommitEffects,
+                        sliderTag = "fx_pitch_slider"
+                    )
+
+                    val fineCentsInt = effectSettings.pitchFineCents.roundToInt()
+                    val fineCentsText = if (fineCentsInt == 0) {
+                        "0 ct"
+                    } else {
+                        String.format(Locale.US, "%+d ct", fineCentsInt)
+                    }
+                    val totalSemitones = effectSettings.totalPitchSemitones
+                    val totalReadout = if (abs(totalSemitones) < 0.02f) {
+                        "0.00 st"
+                    } else {
+                        String.format(Locale.US, "%+.2f st", totalSemitones)
+                    }
+                    EffectFilterSliderRow(
+                        icon = Icons.Filled.GraphicEq,
+                        label = "Pitch Halus (Cents • Total $totalReadout)",
+                        valueLabel = fineCentsText,
+                        value = effectSettings.pitchFineCents,
+                        valueRange = -50f..50f,
+                        accentColor = MaterialTheme.colorScheme.primary,
+                        badgeContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        badgeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        onValueChange = { newVal ->
+                            onEffectChange(
+                                effectSettings.reverb,
+                                effectSettings.pitchSemitones,
+                                newVal,
+                                effectSettings.formantShift,
+                                effectSettings.echo
+                            )
+                        },
+                        onValueChangeFinished = onCommitEffects,
+                        sliderTag = "fx_pitch_fine_cents_slider"
+                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val next = (effectSettings.pitchFineCents - 5f).coerceIn(-50f, 50f)
+                                onEffectChange(
+                                    effectSettings.reverb,
+                                    effectSettings.pitchSemitones,
+                                    next,
+                                    effectSettings.formantShift,
+                                    effectSettings.echo
+                                )
+                                onCommitEffects()
+                            },
+                            enabled = !isProcessing,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .testTag("fx_pitch_fine_minus_5")
+                        ) {
+                            Text("-5 ct", style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onEffectChange(
+                                    effectSettings.reverb,
+                                    effectSettings.pitchSemitones,
+                                    0f,
+                                    effectSettings.formantShift,
+                                    effectSettings.echo
+                                )
+                                onCommitEffects()
+                            },
+                            enabled = !isProcessing && abs(effectSettings.pitchFineCents) >= 1f,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .testTag("fx_pitch_fine_zero")
+                        ) {
+                            Text("0 ct", style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val next = (effectSettings.pitchFineCents + 5f).coerceIn(-50f, 50f)
+                                onEffectChange(
+                                    effectSettings.reverb,
+                                    effectSettings.pitchSemitones,
+                                    next,
+                                    effectSettings.formantShift,
+                                    effectSettings.echo
+                                )
+                                onCommitEffects()
+                            },
+                            enabled = !isProcessing,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .testTag("fx_pitch_fine_plus_5")
+                        ) {
+                            Text("+5 ct", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(2.dp))
+
+                    val formantChar = when {
+                        effectSettings.formantShift <= -2.5f -> "Dalam"
+                        effectSettings.formantShift < -0.25f -> "Hangat"
+                        effectSettings.formantShift <= 0.25f -> "Natural"
+                        effectSettings.formantShift <= 2.5f -> "Terang"
+                        else -> "Cerah"
+                    }
+                    val formantText = if (abs(effectSettings.formantShift) < 0.1f) {
+                        "0.0 st • Natural"
+                    } else {
+                        String.format(Locale.US, "%+.1f st • %s", effectSettings.formantShift, formantChar)
+                    }
+                    EffectFilterSliderRow(
+                        icon = Icons.Outlined.AutoAwesome,
+                        label = "Formant Tuning (Resonansi Vokal)",
+                        valueLabel = formantText,
+                        value = effectSettings.formantShift,
+                        valueRange = -6f..6f,
+                        accentColor = MaterialTheme.colorScheme.secondary,
+                        badgeContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        badgeContentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        onValueChange = { newVal ->
+                            onEffectChange(
+                                effectSettings.reverb,
+                                effectSettings.pitchSemitones,
+                                effectSettings.pitchFineCents,
+                                newVal,
+                                effectSettings.echo
+                            )
+                        },
+                        onValueChangeFinished = onCommitEffects,
+                        sliderTag = "fx_formant_slider"
+                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Dalam (-6 st)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "Natural (0)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "Cerah (+6 st)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    if (!activeClonedVoiceName.isNullOrBlank() && onSaveTuningToClonedVoice != null) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        FilledTonalButton(
+                            onClick = onSaveTuningToClonedVoice,
+                            enabled = !isProcessing && abs(totalSemitones) >= 0.02f,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("fx_save_clone_tuning_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CheckCircle,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Simpan Kalibrasi Pitch ke '$activeClonedVoiceName'",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
             EffectFilterSliderRow(
                 icon = Icons.Outlined.SurroundSound,
                 label = "Reverb (Gema Ruang)",
@@ -879,31 +1157,16 @@ fun VoiceEffectStudioPanel(
                 badgeContainerColor = MaterialTheme.colorScheme.secondaryContainer,
                 badgeContentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                 onValueChange = { newVal ->
-                    onEffectChange(newVal, effectSettings.pitchSemitones, effectSettings.echo)
+                    onEffectChange(
+                        newVal,
+                        effectSettings.pitchSemitones,
+                        effectSettings.pitchFineCents,
+                        effectSettings.formantShift,
+                        effectSettings.echo
+                    )
                 },
                 onValueChangeFinished = onCommitEffects,
                 sliderTag = "fx_reverb_slider"
-            )
-
-            val pitchText = if (abs(effectSettings.pitchSemitones) < 0.1f) {
-                "0 st"
-            } else {
-                String.format(Locale.US, "%+.1f st", effectSettings.pitchSemitones)
-            }
-            EffectFilterSliderRow(
-                icon = Icons.Filled.Tune,
-                label = "Pitch Shift",
-                valueLabel = pitchText,
-                value = effectSettings.pitchSemitones,
-                valueRange = -6f..6f,
-                accentColor = MaterialTheme.colorScheme.primary,
-                badgeContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                badgeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                onValueChange = { newVal ->
-                    onEffectChange(effectSettings.reverb, newVal, effectSettings.echo)
-                },
-                onValueChangeFinished = onCommitEffects,
-                sliderTag = "fx_pitch_slider"
             )
 
             EffectFilterSliderRow(
@@ -916,7 +1179,13 @@ fun VoiceEffectStudioPanel(
                 badgeContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
                 badgeContentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                 onValueChange = { newVal ->
-                    onEffectChange(effectSettings.reverb, effectSettings.pitchSemitones, newVal)
+                    onEffectChange(
+                        effectSettings.reverb,
+                        effectSettings.pitchSemitones,
+                        effectSettings.pitchFineCents,
+                        effectSettings.formantShift,
+                        newVal
+                    )
                 },
                 onValueChangeFinished = onCommitEffects,
                 sliderTag = "fx_echo_slider"

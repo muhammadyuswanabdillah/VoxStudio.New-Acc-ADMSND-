@@ -987,13 +987,16 @@ fun StudioHomeScreen(
 
             if (activeEffectTarget != null) {
                 Spacer(modifier = Modifier.height(16.dp))
+                val activeClonedName = (selectedVoice as? SelectedVoice.Cloned)?.profile?.name
                 VoiceEffectStudioPanel(
                     effectSettings = voiceEffectSettings,
                     isProcessing = isProcessingEffects,
-                    onEffectChange = { reverb, pitchSemitones, echo ->
+                    onEffectChange = { reverb, pitchSemitones, pitchFineCents, formantShift, echo ->
                         viewModel.updateEffectDraft(
                             reverb = reverb,
                             pitchSemitones = pitchSemitones,
+                            pitchFineCents = pitchFineCents,
+                            formantShift = formantShift,
                             echo = echo
                         )
                     },
@@ -1018,6 +1021,12 @@ fun StudioHomeScreen(
                             enhanceClarity = clarity,
                             targetAudioKey = activeEffectTarget
                         )
+                    },
+                    activeClonedVoiceName = activeClonedName,
+                    onSaveTuningToClonedVoice = if (activeClonedName != null) {
+                        { viewModel.applyCloningTuningToActiveProfile(preferSongVoice = false) }
+                    } else {
+                        null
                     }
                 )
             }

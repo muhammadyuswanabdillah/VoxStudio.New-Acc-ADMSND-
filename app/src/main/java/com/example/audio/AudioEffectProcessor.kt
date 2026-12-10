@@ -10,9 +10,12 @@ import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.min
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.tanh
 
 object AudioEffectProcessor {
@@ -66,11 +69,19 @@ object AudioEffectProcessor {
                 )
             }
 
-            // 1. Pitch Shift (tempo-preserving WSOLA + resampling)
-            if (abs(settings.pitchSemitones) >= 0.1f) {
-                val factor = 2.0.pow(settings.pitchSemitones.toDouble() / 12.0).toFloat()
-                    .coerceIn(0.65f, 1.55f)
+            // 1. Granular Pitch Shift (semitones + cents, tempo-preserving WSOLA + resampling)
+            val totalPitchSemitones = settings.totalPitchSemitones
+            if (abs(totalPitchSemitones) >= 0.02f) {
+                val factor = 2.0.pow(totalPitchSemitones.toDouble() / 12.0).toFloat()
+                    .coerceIn(0.62f, 1.62f)
                 signal = applyPitchShift(signal, factor)
+            }
+
+            // 1b. Formant Shift (vocal tract resonance warping via STFT spectral envelope)
+            if (abs(settings.formantShift) >= 0.08f) {
+                val formantFactor = 2.0.pow(settings.formantShift.toDouble() / 12.0).toFloat()
+                    .coerceIn(0.68f, 1.48f)
+                signal = applyFormantShift(signal, formantFactor)
             }
 
             // Pad tail when time-based FX (Echo / Reverb) are enabled so decay rings out naturally
@@ -213,6 +224,156 @@ object AudioEffectProcessor {
             output[i] = stretched[idx] * (1f - frac) + stretched[idx + 1] * frac
         }
         return output
+    }
+
+    private fun applyFormantShift(input: FloatArray, formantFactor: Float): FloatArray {
+        val originalLen = input.size
+        val fftSize = 1024
+        val hop = 256
+        val halfBins = fftSize / 2
+        if (originalLen < fftSize) return input
+
+        val hann = FloatArray(fftSize) { i ->
+            (0.5f * (1f - cos(2.0 * PI * i / (fftSize - 1))).toFloat())
+        }
+
+        val output = FloatArray(originalLen)
+        val olaNorm = FloatArray(originalLen)
+
+        val re = FloatArray(fftSize)
+        val im = FloatArray(fftSize)
+        val mag = FloatArray(halfBins + 1)
+        val logMag = FloatArray(halfBins + 1)
+        val env = FloatArray(halfBins + 1)
+
+        var frameStart = 0
+        while (frameStart < originalLen) {
+            for (i in 0 until fftSize) {
+                val srcIdx = frameStart + i
+                re[i] = if (srcIdx < originalLen) input[srcIdx] * hann[i] else 0f
+                im[i] = 0f
+            }
+
+            fftRadix2(re, im, invert = false)
+
+            for (k in 0..halfBins) {
+                val m = hypot(re[k], im[k])
+                mag[k] = m
+                logMag[k] = ln(m.coerceAtLeast(1e-5f))
+            }
+
+            // Smooth log-magnitude spectrum to isolate vocal tract formant envelope
+            val smoothRadius = 11
+            for (k in 0..halfBins) {
+                val startK = (k - smoothRadius).coerceAtLeast(0)
+                val endK = (k + smoothRadius).coerceAtMost(halfBins)
+                var acc = 0f
+                var count = 0
+                for (j in startK..endK) {
+                    acc += logMag[j]
+                    count++
+                }
+                env[k] = exp(acc / count)
+            }
+
+            // Warp spectral envelope only while keeping harmonic F0 frequencies & phases intact
+            for (k in 1 until halfBins) {
+                val srcBin = k / formantFactor
+                val warpedEnv = if (srcBin <= halfBins) {
+                    val idx = srcBin.toInt().coerceIn(0, halfBins - 1)
+                    val frac = (srcBin - idx).coerceIn(0f, 1f)
+                    env[idx] * (1f - frac) + env[idx + 1] * frac
+                } else {
+                    val excess = srcBin - halfBins
+                    env[halfBins] * exp(-0.08f * excess)
+                }
+
+                val gain = (warpedEnv / env[k].coerceAtLeast(1e-5f)).coerceIn(0.22f, 3.2f)
+                re[k] *= gain
+                im[k] *= gain
+                re[fftSize - k] *= gain
+                im[fftSize - k] *= gain
+            }
+
+            fftRadix2(re, im, invert = true)
+
+            val limit = minOf(fftSize, originalLen - frameStart)
+            for (i in 0 until limit) {
+                val w = hann[i]
+                val outIdx = frameStart + i
+                output[outIdx] += re[i] * w
+                olaNorm[outIdx] += w * w
+            }
+
+            frameStart += hop
+        }
+
+        for (i in 0 until originalLen) {
+            val n = olaNorm[i]
+            if (n > 1e-4f) {
+                output[i] /= n
+            }
+        }
+        return output
+    }
+
+    private fun fftRadix2(re: FloatArray, im: FloatArray, invert: Boolean) {
+        val n = re.size
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while (j and bit != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (i < j) {
+                val tr = re[i]
+                re[i] = re[j]
+                re[j] = tr
+                val ti = im[i]
+                im[i] = im[j]
+                im[j] = ti
+            }
+        }
+
+        var len = 2
+        while (len <= n) {
+            val angle = (2.0 * PI / len) * if (invert) 1.0 else -1.0
+            val wLenRe = cos(angle).toFloat()
+            val wLenIm = sin(angle).toFloat()
+            var i = 0
+            while (i < n) {
+                var wRe = 1f
+                var wIm = 0f
+                val halfLen = len / 2
+                for (k in 0 until halfLen) {
+                    val evenIdx = i + k
+                    val oddIdx = i + k + halfLen
+                    val uRe = re[evenIdx]
+                    val uIm = im[evenIdx]
+                    val vRe = re[oddIdx] * wRe - im[oddIdx] * wIm
+                    val vIm = re[oddIdx] * wIm + im[oddIdx] * wRe
+                    re[evenIdx] = uRe + vRe
+                    im[evenIdx] = uIm + vIm
+                    re[oddIdx] = uRe - vRe
+                    im[oddIdx] = uIm - vIm
+                    val nextWRe = wRe * wLenRe - wIm * wLenIm
+                    wIm = wRe * wLenIm + wIm * wLenRe
+                    wRe = nextWRe
+                }
+                i += len
+            }
+            len = len shl 1
+        }
+
+        if (invert) {
+            val invN = 1f / n
+            for (i in 0 until n) {
+                re[i] *= invN
+                im[i] *= invN
+            }
+        }
     }
 
     private fun applyEcho(input: FloatArray, sampleRate: Int, amount: Float): FloatArray {

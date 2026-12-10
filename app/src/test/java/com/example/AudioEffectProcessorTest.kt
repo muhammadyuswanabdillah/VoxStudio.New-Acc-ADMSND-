@@ -103,4 +103,119 @@ class AudioEffectProcessorTest {
             dst.delete()
         }
     }
+
+    @Test
+    fun granularPitchCents_andFormantShift_preserveDurationAndShiftSpectralEnergy() = runTest {
+        val sampleRate = 24_000
+        val durationMs = 1000
+        val sampleCount = (sampleRate * durationMs) / 1000
+        val src = File.createTempFile("dry_formant", ".wav")
+        val dstUp = File.createTempFile("fx_formant_up", ".wav")
+        val dstDown = File.createTempFile("fx_formant_down", ".wav")
+        val dstCents = File.createTempFile("fx_cents", ".wav")
+
+        try {
+            // Create rich harmonic vocal-like source (F0=200Hz + mid harmonics around 800Hz + 1600Hz)
+            val dataSize = sampleCount * 2
+            val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+                put("RIFF".toByteArray(Charsets.US_ASCII))
+                putInt(36 + dataSize)
+                put("WAVE".toByteArray(Charsets.US_ASCII))
+                put("fmt ".toByteArray(Charsets.US_ASCII))
+                putInt(16)
+                putShort(1.toShort())
+                putShort(1.toShort())
+                putInt(sampleRate)
+                putInt(sampleRate * 2)
+                putShort(2.toShort())
+                putShort(16.toShort())
+                put("data".toByteArray(Charsets.US_ASCII))
+                putInt(dataSize)
+            }.array()
+            val pcm = ByteArray(dataSize)
+            val buf = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until sampleCount) {
+                val t = i.toDouble() / sampleRate
+                val wave = 0.25 * sin(2.0 * PI * 200.0 * t) +
+                    0.35 * sin(2.0 * PI * 800.0 * t) +
+                    0.20 * sin(2.0 * PI * 1600.0 * t)
+                buf.putShort((wave * 20_000.0).toInt().toShort())
+            }
+            FileOutputStream(src).use {
+                it.write(header)
+                it.write(pcm)
+            }
+
+            // 1. Fine pitch cents (+35 cents) preserves duration and differs from untouched
+            val centsRes = AudioEffectProcessor.processWavFile(
+                sourceFile = src,
+                destinationFile = dstCents,
+                settings = VoiceEffectSettings(pitchSemitones = 0f, pitchFineCents = 35f)
+            )
+            assertTrue(centsRes.isSuccess)
+            assertEquals(1000L, centsRes.getOrThrow())
+            assertTrue(dstCents.length() == src.length())
+
+            // 2. Positive & negative formant shifts preserve duration and alter spectral energy
+            val upRes = AudioEffectProcessor.processWavFile(
+                sourceFile = src,
+                destinationFile = dstUp,
+                settings = VoiceEffectSettings(formantShift = 5.0f)
+            )
+            val downRes = AudioEffectProcessor.processWavFile(
+                sourceFile = src,
+                destinationFile = dstDown,
+                settings = VoiceEffectSettings(formantShift = -5.0f)
+            )
+            assertTrue(upRes.isSuccess)
+            assertTrue(downRes.isSuccess)
+            assertEquals(1000L, upRes.getOrThrow())
+            assertEquals(1000L, downRes.getOrThrow())
+
+            fun highToLowZeroCrossingEnergy(file: File): Double {
+                val bytes = file.readBytes()
+                val pcmBuf = ByteBuffer.wrap(bytes, 44, bytes.size - 44).order(ByteOrder.LITTLE_ENDIAN)
+                var prev = 0.0
+                var crossings = 0
+                var rms = 0.0
+                val n = (bytes.size - 44) / 2
+                for (i in 0 until n) {
+                    val v = pcmBuf.getShort(i * 2) / 32768.0
+                    rms += v * v
+                    if (i > 0 && ((prev < 0 && v >= 0) || (prev >= 0 && v < 0))) {
+                        crossings++
+                    }
+                    prev = v
+                }
+                assertTrue("Processed signal should remain audible", rms > 1.0)
+                return crossings.toDouble()
+            }
+
+            val upCrossings = highToLowZeroCrossingEnergy(dstUp)
+            val downCrossings = highToLowZeroCrossingEnergy(dstDown)
+            assertTrue(
+                "Positive formant shift ($upCrossings) should raise zero-crossing spectral brightness vs negative ($downCrossings)",
+                upCrossings > downCrossings
+            )
+        } finally {
+            src.delete()
+            dstUp.delete()
+            dstDown.delete()
+            dstCents.delete()
+        }
+    }
+
+    @Test
+    fun voiceEffectSettings_tracksGranularPitchAndFormantDefaults() {
+        val defaultFx = VoiceEffectSettings()
+        assertTrue(defaultFx.isDefault)
+        assertEquals(0f, defaultFx.totalPitchSemitones, 0.001f)
+
+        val centsOnly = VoiceEffectSettings(pitchFineCents = 12f)
+        assertTrue(!centsOnly.isDefault)
+        assertEquals(0.12f, centsOnly.totalPitchSemitones, 0.001f)
+
+        val formantOnly = VoiceEffectSettings(formantShift = -2.5f)
+        assertTrue(!formantOnly.isDefault)
+    }
 }

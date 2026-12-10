@@ -133,7 +133,7 @@ private val studioDestinations = listOf(
     ),
     StudioDestination(
         route = ROUTE_LIBRARY,
-        label = "Koleksi",
+        label = "Riwayat",
         selectedIcon = Icons.Filled.LibraryMusic,
         unselectedIcon = Icons.Outlined.LibraryMusic,
         testTag = "nav_library"
@@ -380,7 +380,10 @@ private fun VoxStudioShell(
                             onSignOutClick = {
                                 viewModel.audioEngine.stopPlayback()
                                 signOutUser(credentialManager, scope)
-                            }
+                            },
+                            onOpenInVoStudio = { navigateToRoute(ROUTE_STUDIO) },
+                            onOpenInSongStudio = { navigateToRoute(ROUTE_SONG_STUDIO) },
+                            onOpenInDuetStudio = { navigateToRoute(ROUTE_DUET_STUDIO) }
                         )
                     }
                 }

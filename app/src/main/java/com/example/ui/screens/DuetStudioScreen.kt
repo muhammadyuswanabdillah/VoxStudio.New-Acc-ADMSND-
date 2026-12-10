@@ -932,10 +932,12 @@ fun DuetStudioScreen(
                 VoiceEffectStudioPanel(
                     effectSettings = voiceEffectSettings,
                     isProcessing = isProcessingEffects,
-                    onEffectChange = { reverb, pitchSemitones, echo ->
+                    onEffectChange = { reverb, pitchSemitones, pitchFineCents, formantShift, echo ->
                         viewModel.updateEffectDraft(
                             reverb = reverb,
                             pitchSemitones = pitchSemitones,
+                            pitchFineCents = pitchFineCents,
+                            formantShift = formantShift,
                             echo = echo
                         )
                     },
