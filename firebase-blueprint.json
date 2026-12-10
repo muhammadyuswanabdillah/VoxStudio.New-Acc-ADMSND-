@@ -1,0 +1,163 @@
+{
+  "entities": {
+    "VoiceProfile": {
+      "title": "VoiceProfile",
+      "description": "A user-saved cloned or customized studio voice profile.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name for the voice profile."
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["CLONED", "TEMPLATE"],
+          "description": "Whether the voice was cloned from an uploaded/recorded sample or derived from a template."
+        },
+        "baseVoiceId": {
+          "type": "string",
+          "description": "Underlying Gemini TTS voice identifier (e.g. Kore, Puck, Charon, Fenrir, Aoede, Zephyr, Leda, Orus)."
+        },
+        "vocalCharacter": {
+          "type": "string",
+          "description": "Short summary of timbre, pitch, and vocal texture."
+        },
+        "accentStyle": {
+          "type": "string",
+          "description": "Detected or chosen language/accent style."
+        },
+        "directionPrompt": {
+          "type": "string",
+          "description": "Detailed style and cadence instructions passed to the TTS engine."
+        },
+        "sampleFileName": {
+          "type": "string",
+          "description": "Original sample filename when cloned from user audio."
+        },
+        "pitch": {
+          "type": "number",
+          "description": "Playback pitch multiplier between 0.70 and 1.40."
+        },
+        "speed": {
+          "type": "number",
+          "description": "Playback speed multiplier between 0.70 and 1.50."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "name",
+        "sourceType",
+        "baseVoiceId",
+        "vocalCharacter",
+        "accentStyle",
+        "directionPrompt",
+        "sampleFileName",
+        "pitch",
+        "speed",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VoiceoverTake": {
+      "title": "VoiceoverTake",
+      "description": "A generated voiceover script and audio take metadata record.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Project or take title."
+        },
+        "scriptText": {
+          "type": "string",
+          "description": "Voiceover script text spoken in the take."
+        },
+        "voiceName": {
+          "type": "string",
+          "description": "Human-readable name of the cloned or template voice used."
+        },
+        "voiceSourceType": {
+          "type": "string",
+          "enum": ["CLONED", "TEMPLATE"],
+          "description": "Whether a CLONED or TEMPLATE voice produced this take."
+        },
+        "baseVoiceId": {
+          "type": "string",
+          "description": "Underlying Gemini TTS voice identifier."
+        },
+        "emotionPreset": {
+          "type": "string",
+          "description": "Selected expressive delivery preset."
+        },
+        "pitch": {
+          "type": "number",
+          "description": "Pitch multiplier used during playback."
+        },
+        "speed": {
+          "type": "number",
+          "description": "Speed multiplier used during playback."
+        },
+        "durationMs": {
+          "type": "integer",
+          "description": "Audio duration in milliseconds."
+        },
+        "audioFileName": {
+          "type": "string",
+          "description": "Local WAV file name stored in app files directory."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "title",
+        "scriptText",
+        "voiceName",
+        "voiceSourceType",
+        "baseVoiceId",
+        "emotionPreset",
+        "pitch",
+        "speed",
+        "durationMs",
+        "audioFileName",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/voiceProfiles/{profileId}": {
+      "schema": { "$ref": "#/entities/VoiceProfile" },
+      "description": "User-owned cloned and customized voice profiles."
+    },
+    "/users/{userId}/voiceoverTakes/{takeId}": {
+      "schema": { "$ref": "#/entities/VoiceoverTake" },
+      "description": "User-owned generated voiceover takes and scripts."
+    }
+  }
+}

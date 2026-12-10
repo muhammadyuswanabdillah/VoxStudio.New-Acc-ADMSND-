@@ -1,0 +1,6 @@
+{
+  "name": "VoxStudio",
+  "description": "Voice Over studio app with voice cloning from uploaded audio samples and curated studio template voices.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

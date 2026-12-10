@@ -1,0 +1,125 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidVoiceProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+             data.sourceType in ['CLONED', 'TEMPLATE'] &&
+             data.baseVoiceId is string && data.baseVoiceId.size() >= 1 && data.baseVoiceId.size() <= 30 &&
+             data.vocalCharacter is string && data.vocalCharacter.size() <= 240 &&
+             data.accentStyle is string && data.accentStyle.size() <= 120 &&
+             data.directionPrompt is string && data.directionPrompt.size() <= 600 &&
+             data.sampleFileName is string && data.sampleFileName.size() <= 120 &&
+             data.pitch is number && data.pitch >= 0.7 && data.pitch <= 1.4 &&
+             data.speed is number && data.speed >= 0.7 && data.speed <= 1.5 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidVoiceoverTake(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+             data.scriptText is string && data.scriptText.size() >= 1 && data.scriptText.size() <= 3000 &&
+             data.voiceName is string && data.voiceName.size() >= 1 && data.voiceName.size() <= 60 &&
+             data.voiceSourceType in ['CLONED', 'TEMPLATE'] &&
+             data.baseVoiceId is string && data.baseVoiceId.size() >= 1 && data.baseVoiceId.size() <= 30 &&
+             data.emotionPreset is string && data.emotionPreset.size() <= 40 &&
+             data.pitch is number && data.pitch >= 0.7 && data.pitch <= 1.4 &&
+             data.speed is number && data.speed >= 0.7 && data.speed <= 1.5 &&
+             data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 3600000 &&
+             data.audioFileName is string && data.audioFileName.size() <= 120 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/voiceProfiles/{profileId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(profileId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(profileId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'name', 'sourceType', 'baseVoiceId',
+                         'vocalCharacter', 'accentStyle', 'directionPrompt',
+                         'sampleFileName', 'pitch', 'speed', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'name', 'sourceType', 'baseVoiceId',
+                         'vocalCharacter', 'accentStyle', 'directionPrompt',
+                         'sampleFileName', 'pitch', 'speed', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidVoiceProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(profileId) &&
+                       isValidVoiceProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'name', 'vocalCharacter', 'accentStyle', 'directionPrompt',
+                         'pitch', 'speed', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(profileId);
+    }
+
+    match /users/{userId}/voiceoverTakes/{takeId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(takeId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(takeId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'title', 'scriptText', 'voiceName',
+                         'voiceSourceType', 'baseVoiceId', 'emotionPreset',
+                         'pitch', 'speed', 'durationMs', 'audioFileName',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'title', 'scriptText', 'voiceName',
+                         'voiceSourceType', 'baseVoiceId', 'emotionPreset',
+                         'pitch', 'speed', 'durationMs', 'audioFileName',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidVoiceoverTake(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(takeId) &&
+                       isValidVoiceoverTake(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'title', 'pitch', 'speed', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(takeId);
+    }
+  }
+}
