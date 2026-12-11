@@ -11,7 +11,6 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -59,12 +58,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -73,6 +71,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.model.VoiceProfile
 import com.example.data.model.VoiceSourceType
+import com.example.ui.components.AsyncDrawableImage
 import com.example.ui.components.GradientPrimaryButton
 import com.example.ui.components.LiveMicLevelMeter
 import com.example.ui.components.LivePulseDot
@@ -128,16 +127,21 @@ fun VoiceLabScreen(
     }
 
     val isAnalyzing = analysisState is CloneAnalysisState.Analyzing
-    val orbTransition = rememberInfiniteTransition(label = "cloneOrb")
-    val orbPulse by orbTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.07f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(850, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "cloneOrbPulse"
-    )
+    val orbPulse = if (isRecording || isAnalyzing) {
+        val orbTransition = rememberInfiniteTransition(label = "cloneOrb")
+        val animated by orbTransition.animateFloat(
+            initialValue = 1f,
+            targetValue = 1.07f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(850, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "cloneOrbPulse"
+        )
+        animated
+    } else {
+        1f
+    }
 
     StudioAtmosphericBackground(modifier = modifier) {
         Column(
@@ -160,8 +164,8 @@ fun VoiceLabScreen(
                         )
                     )
                 ),
-                tonalElevation = 6.dp,
-                shadowElevation = 6.dp,
+                tonalElevation = 4.dp,
+                shadowElevation = 2.dp,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -172,7 +176,10 @@ fun VoiceLabScreen(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .size(86.dp)
-                            .scale(if (isRecording || isAnalyzing) orbPulse else 1f)
+                            .graphicsLayer {
+                                scaleX = orbPulse
+                                scaleY = orbPulse
+                            }
                             .clip(CircleShape)
                             .border(
                                 width = 2.dp,
@@ -186,8 +193,8 @@ fun VoiceLabScreen(
                             )
                             .padding(3.dp)
                     ) {
-                        Image(
-                            painter = painterResource(id = R.drawable.img_clone_orb),
+                        AsyncDrawableImage(
+                            resId = R.drawable.img_clone_orb,
                             contentDescription = "Ilustrasi kloning DNA vokal",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
@@ -409,7 +416,16 @@ fun VoiceLabScreen(
                         Spacer(modifier = Modifier.height(10.dp))
 
                         OutlinedButton(
-                            onClick = { viewModel.enhanceVoiceLabSample(context) },
+                            onClick = {
+                                viewModel.requestConfirmation(
+                                    title = "Jernihkan & Hapus Noise?",
+                                    question = "Proses sampel '${currentSample.fileName}' untuk mengurangi noise latar sebelum kloning?",
+                                    detailChip = currentSample.fileName,
+                                    confirmLabel = "Ya, Jernihkan"
+                                ) {
+                                    viewModel.enhanceVoiceLabSample(context)
+                                }
+                            },
                             enabled = !isEnhancingSample && !isAnalyzing,
                             shape = MaterialTheme.shapes.medium,
                             modifier = Modifier
@@ -450,7 +466,16 @@ fun VoiceLabScreen(
                         Spacer(modifier = Modifier.height(10.dp))
 
                         GradientPrimaryButton(
-                            onClick = { viewModel.analyzeUploadedSample() },
+                            onClick = {
+                                viewModel.requestConfirmation(
+                                    title = "Analisis & Kloning Suara?",
+                                    question = "Petakan DNA vokal, intonasi, dan karakter suara dari '${currentSample.fileName}' menggunakan AI?",
+                                    detailChip = currentSample.fileName,
+                                    confirmLabel = "Ya, Analisis"
+                                ) {
+                                    viewModel.analyzeUploadedSample()
+                                }
+                            },
                             enabled = !isAnalyzing,
                             accentPair = Pair(
                                 MaterialTheme.colorScheme.secondary,
@@ -627,7 +652,17 @@ fun VoiceLabScreen(
 
                         val canSaveClone = !isSavingClone && cloneNameDraft.isNotBlank()
                         GradientPrimaryButton(
-                            onClick = { viewModel.saveClonedVoiceProfile(onUseClonedVoiceInStudio) },
+                            onClick = {
+                                val profileLabel = cloneNameDraft.trim().ifEmpty { analysis.suggestedName }
+                                viewModel.requestConfirmation(
+                                    title = "Simpan Profil Suara Kloning?",
+                                    question = "Simpan '$profileLabel' ke akun kamu dan langsung aktifkan di Studio Voice Over?",
+                                    detailChip = profileLabel,
+                                    confirmLabel = "Ya, Simpan"
+                                ) {
+                                    viewModel.saveClonedVoiceProfile(onUseClonedVoiceInStudio)
+                                }
+                            },
                             enabled = canSaveClone,
                             modifier = Modifier.testTag("save_clone_button")
                         ) {
@@ -709,7 +744,17 @@ fun VoiceLabScreen(
                                         viewModel.selectClonedVoice(profile)
                                         onUseClonedVoiceInStudio()
                                     },
-                                    onDeleteClick = { viewModel.deleteVoiceProfile(profile.id) }
+                                    onDeleteClick = {
+                                        viewModel.requestConfirmation(
+                                            title = "Hapus Profil Suara Kloning?",
+                                            question = "Profil kloning '${profile.name}' akan dihapus permanen dari akun kamu. Lanjutkan?",
+                                            detailChip = profile.name,
+                                            confirmLabel = "Ya, Hapus",
+                                            isDestructive = true
+                                        ) {
+                                            viewModel.deleteVoiceProfile(profile.id)
+                                        }
+                                    }
                                 )
                             }
                         }

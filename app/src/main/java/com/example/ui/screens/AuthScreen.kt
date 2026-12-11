@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,13 +44,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import com.example.R
 import com.example.firebase.attemptAutoSignIn
 import com.example.firebase.onGoogleSignInClicked
+import com.example.ui.components.AsyncDrawableImage
 import com.example.ui.components.GradientPrimaryButton
 import com.example.ui.components.StudioAtmosphericBackground
 
@@ -107,14 +106,14 @@ fun AuthScreen(
                         )
                     )
                 ),
-                shadowElevation = 8.dp,
+                shadowElevation = 2.dp,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(210.dp)
             ) {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_studio_banner),
+                    AsyncDrawableImage(
+                        resId = R.drawable.img_studio_banner,
                         contentDescription = "Ilustrasi studio rekaman VoxStudio",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()

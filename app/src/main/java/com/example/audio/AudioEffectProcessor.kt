@@ -1,5 +1,6 @@
 package com.example.audio
 
+import com.example.data.model.AmbientMixSettings
 import com.example.data.model.VoiceEffectSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -23,7 +24,8 @@ object AudioEffectProcessor {
     suspend fun processWavFile(
         sourceFile: File,
         destinationFile: File,
-        settings: VoiceEffectSettings
+        settings: VoiceEffectSettings,
+        ambientMix: AmbientMixSettings = AmbientMixSettings()
     ): Result<Long> = withContext(Dispatchers.Default) {
         try {
             if (!sourceFile.exists() || sourceFile.length() <= 44L) {
@@ -104,6 +106,15 @@ object AudioEffectProcessor {
             // 3. Reverb (Schroeder comb + all-pass room network)
             if (settings.reverb > 0.01f) {
                 signal = applyReverb(signal, sampleRate, settings.reverb.coerceIn(0f, 1f))
+            }
+
+            // 3b. Independent Voice + Ambient/SFX Mixing (with optional Smart Auto-Ducking)
+            if (ambientMix.isActive) {
+                signal = AmbientSoundEngine.mixVoiceAndAmbient(
+                    vocalSamples = signal,
+                    sampleRate = sampleRate,
+                    mixSettings = ambientMix
+                )
             }
 
             // 4. Soft peak limiter to keep output clean & non-clipping

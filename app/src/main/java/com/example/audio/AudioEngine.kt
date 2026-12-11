@@ -17,6 +17,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.content.FileProvider
+import com.example.data.model.AmbientMixSettings
 import com.example.data.model.ExportAudioFormat
 import com.example.data.model.SongGenrePreset
 import com.example.data.model.VoiceEffectSettings
@@ -59,7 +60,8 @@ data class PlaybackState(
     val durationMs: Int = 0,
     val pitch: Float = 1.0f,
     val speed: Float = 1.0f,
-    val waveform: List<Float> = emptyList()
+    val waveform: List<Float> = emptyList(),
+    val liveLevel: Float = 0f
 )
 
 class AudioEngine(private val appContext: Context) {
@@ -99,16 +101,22 @@ class AudioEngine(private val appContext: Context) {
         return getTakeFile(fileName)
     }
 
+    fun getAmbientPreviewFile(trackId: String): File {
+        val safeId = trackId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        return File(appContext.cacheDir, "ambient_preview_$safeId.wav")
+    }
+
     suspend fun applyEffectsToTake(
         fileName: String,
-        settings: VoiceEffectSettings
+        settings: VoiceEffectSettings,
+        ambientMix: AmbientMixSettings = AmbientMixSettings()
     ): Result<Pair<File, Long>> {
         val dryFile = getTakeFile(fileName)
         if (!dryFile.exists() || dryFile.length() <= 44L) {
             return Result.failure(IllegalStateException("File audio asli tidak ditemukan."))
         }
         val fxFile = getProcessedTakeFile(fileName)
-        if (settings.isDefault) {
+        if (settings.isDefault && !ambientMix.isActive) {
             if (fxFile.exists()) {
                 try {
                     fxFile.delete()
@@ -118,7 +126,7 @@ class AudioEngine(private val appContext: Context) {
             val durationMs = estimateWavDurationMs(dryFile.readBytes())
             return Result.success(dryFile to durationMs)
         }
-        return AudioEffectProcessor.processWavFile(dryFile, fxFile, settings).map { durationMs ->
+        return AudioEffectProcessor.processWavFile(dryFile, fxFile, settings, ambientMix).map { durationMs ->
             fxFile to durationMs
         }
     }
@@ -172,7 +180,8 @@ class AudioEngine(private val appContext: Context) {
                     progressJob?.cancel()
                     _playbackState.value = _playbackState.value.copy(
                         isPlaying = false,
-                        positionMs = 0
+                        positionMs = 0,
+                        liveLevel = 0f
                     )
                 }
                 if (shouldPlay) {
@@ -180,16 +189,18 @@ class AudioEngine(private val appContext: Context) {
                 }
             }
             mediaPlayer = player
+            val durationMs = player.duration.coerceAtLeast(1)
             _playbackState.value = PlaybackState(
                 activeAudioKey = audioKey,
                 title = prevTitle,
                 subtitle = prevSubtitle,
                 isPlaying = shouldPlay,
                 positionMs = 0,
-                durationMs = player.duration.coerceAtLeast(1),
+                durationMs = durationMs,
                 pitch = prevPitch,
                 speed = prevSpeed,
-                waveform = waveform
+                waveform = waveform,
+                liveLevel = if (shouldPlay) sampleWaveformLevel(waveform, 0, durationMs) else 0f
             )
             if (shouldPlay) {
                 startProgressTicker(scope)
@@ -345,20 +356,20 @@ class AudioEngine(private val appContext: Context) {
         }
     }
 
-    fun extractWaveformFromFile(file: File, barCount: Int = 44): List<Float> {
-        if (!file.exists() || file.length() <= 44L) return List(barCount) { 0.25f }
+    fun extractWaveformFromFile(file: File, barCount: Int = 64): List<Float> {
+        if (!file.exists() || file.length() <= 44L) return List(barCount.coerceAtLeast(1)) { 0.25f }
         return try {
             val bytes = file.readBytes()
             extractWaveformFromWavBytes(bytes, barCount)
         } catch (_: Exception) {
-            List(barCount) { 0.25f }
+            List(barCount.coerceAtLeast(1)) { 0.25f }
         }
     }
 
-    fun extractWaveformFromWavBytes(wavBytes: ByteArray, barCount: Int = 44): List<Float> {
+    fun extractWaveformFromWavBytes(wavBytes: ByteArray, barCount: Int = 64): List<Float> {
         val headerOffset = if (wavBytes.size > 44) 44 else 0
         val sampleCount = (wavBytes.size - headerOffset) / 2
-        if (sampleCount <= 0) return List(barCount) { 0.2f }
+        if (sampleCount <= 0 || barCount <= 0) return List(barCount.coerceAtLeast(1)) { 0.2f }
 
         val step = (sampleCount / barCount).coerceAtLeast(1)
         val buffer = ByteBuffer.wrap(wavBytes, headerOffset, wavBytes.size - headerOffset)
@@ -369,20 +380,35 @@ class AudioEngine(private val appContext: Context) {
             val startSample = bar * step
             val endSample = min(startSample + step, sampleCount)
             var peak = 0f
+            var sumSq = 0.0
+            var sampled = 0
             var index = startSample
-            val innerStep = ((endSample - startSample) / 24).coerceAtLeast(1)
+            val innerStep = ((endSample - startSample) / 32).coerceAtLeast(1)
             while (index < endSample) {
                 val bytePos = index * 2
                 if (bytePos + 1 < buffer.limit()) {
                     val sample = abs(buffer.getShort(bytePos).toInt()) / 32768f
                     if (sample > peak) peak = sample
+                    sumSq += (sample * sample).toDouble()
+                    sampled++
                 }
                 index += innerStep
             }
-            rawAmps[bar] = peak
+            val rms = if (sampled > 0) sqrt(sumSq / sampled).toFloat() else 0f
+            rawAmps[bar] = 0.62f * peak + 0.38f * rms
         }
-        val maxAmp = rawAmps.maxOrNull()?.takeIf { it > 0.05f } ?: 1f
+        val maxAmp = rawAmps.maxOrNull()?.takeIf { it > 0.04f } ?: 1f
         return rawAmps.map { (it / maxAmp).coerceIn(0.12f, 1f) }
+    }
+
+    fun sampleWaveformLevel(waveform: List<Float>, positionMs: Int, durationMs: Int): Float {
+        if (waveform.isEmpty() || durationMs <= 0) return 0f
+        val fraction = (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        val scaledIndex = fraction * (waveform.size - 1)
+        val low = scaledIndex.toInt().coerceIn(0, waveform.lastIndex)
+        val high = (low + 1).coerceIn(0, waveform.lastIndex)
+        val t = scaledIndex - low
+        return (waveform[low] * (1f - t) + waveform[high] * t).coerceIn(0f, 1f)
     }
 
     fun playFile(
@@ -429,22 +455,25 @@ class AudioEngine(private val appContext: Context) {
                     progressJob?.cancel()
                     _playbackState.value = _playbackState.value.copy(
                         isPlaying = false,
-                        positionMs = 0
+                        positionMs = 0,
+                        liveLevel = 0f
                     )
                 }
                 start()
             }
             mediaPlayer = player
+            val durationMs = player.duration.coerceAtLeast(1)
             _playbackState.value = PlaybackState(
                 activeAudioKey = audioKey,
                 title = title,
                 subtitle = subtitle,
                 isPlaying = true,
                 positionMs = 0,
-                durationMs = player.duration.coerceAtLeast(1),
+                durationMs = durationMs,
                 pitch = pitch.coerceIn(0.7f, 1.4f),
                 speed = speed.coerceIn(0.7f, 1.5f),
-                waveform = waveform
+                waveform = waveform,
+                liveLevel = sampleWaveformLevel(waveform, 0, durationMs)
             )
             startProgressTicker(scope)
         } catch (e: Exception) {
@@ -459,7 +488,10 @@ class AudioEngine(private val appContext: Context) {
                 if (it.isPlaying) it.pause()
             }
             progressJob?.cancel()
-            _playbackState.value = _playbackState.value.copy(isPlaying = false)
+            _playbackState.value = _playbackState.value.copy(
+                isPlaying = false,
+                liveLevel = 0f
+            )
         } catch (e: Exception) {
             Log.w(TAG, "Pause playback failed: ${e.message}")
         }
@@ -469,7 +501,11 @@ class AudioEngine(private val appContext: Context) {
         try {
             mediaPlayer?.let {
                 it.start()
-                _playbackState.value = _playbackState.value.copy(isPlaying = true)
+                val cur = _playbackState.value
+                _playbackState.value = cur.copy(
+                    isPlaying = true,
+                    liveLevel = sampleWaveformLevel(cur.waveform, cur.positionMs, cur.durationMs)
+                )
                 startProgressTicker(scope)
             }
         } catch (e: Exception) {
@@ -480,9 +516,15 @@ class AudioEngine(private val appContext: Context) {
     fun seekTo(positionMs: Int) {
         try {
             mediaPlayer?.let { player ->
-                val clamped = positionMs.coerceIn(0, player.duration.coerceAtLeast(0))
+                val duration = player.duration.coerceAtLeast(1)
+                val clamped = positionMs.coerceIn(0, duration)
                 player.seekTo(clamped)
-                _playbackState.value = _playbackState.value.copy(positionMs = clamped)
+                val cur = _playbackState.value
+                _playbackState.value = cur.copy(
+                    positionMs = clamped,
+                    durationMs = duration,
+                    liveLevel = sampleWaveformLevel(cur.waveform, clamped, duration)
+                )
             }
         } catch (e: Exception) {
             Log.w(TAG, "Seek failed: ${e.message}")
@@ -530,9 +572,13 @@ class AudioEngine(private val appContext: Context) {
                 val player = mediaPlayer ?: break
                 try {
                     if (player.isPlaying) {
-                        _playbackState.value = _playbackState.value.copy(
-                            positionMs = player.currentPosition,
-                            durationMs = player.duration.coerceAtLeast(1)
+                        val pos = player.currentPosition
+                        val dur = player.duration.coerceAtLeast(1)
+                        val cur = _playbackState.value
+                        _playbackState.value = cur.copy(
+                            positionMs = pos,
+                            durationMs = dur,
+                            liveLevel = sampleWaveformLevel(cur.waveform, pos, dur)
                         )
                     } else {
                         break
@@ -540,7 +586,7 @@ class AudioEngine(private val appContext: Context) {
                 } catch (_: Exception) {
                     break
                 }
-                delay(60L)
+                delay(32L)
             }
         }
     }

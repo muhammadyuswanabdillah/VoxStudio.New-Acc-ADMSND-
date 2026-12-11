@@ -300,9 +300,16 @@ fun LibraryScreen(
                                 onTogglePlayPause = { viewModel.togglePlayPause() },
                                 onSeek = { viewModel.seekTo(it) },
                                 onDownloadClick = {
-                                    viewModel.downloadAudioFile(activeKey, playbackState.title) { suggestedName ->
-                                        pendingSafSourceFile = activeKey
-                                        safDownloadLauncher.launch(suggestedName)
+                                    viewModel.requestConfirmation(
+                                        title = "Unduh Audio WAV?",
+                                        question = "Simpan '${playbackState.title}' ke folder Download perangkat kamu?",
+                                        detailChip = "WAV Studio",
+                                        confirmLabel = "Ya, Unduh"
+                                    ) {
+                                        viewModel.downloadAudioFile(activeKey, playbackState.title) { suggestedName ->
+                                            pendingSafSourceFile = activeKey
+                                            safDownloadLauncher.launch(suggestedName)
+                                        }
                                     }
                                 },
                                 isDownloading = downloadingKey == activeKey,
@@ -368,7 +375,14 @@ fun LibraryScreen(
                                         viewModel.applyEffectPreset(preset, targetAudioKey = activeKey)
                                     },
                                     onResetEffects = {
-                                        viewModel.resetVoiceEffects(targetAudioKey = activeKey)
+                                        viewModel.requestConfirmation(
+                                            title = "Reset Efek Suara?",
+                                            question = "Kembalikan semua slider Pitch, Formant, Reverb, dan Echo ke pengaturan standar?",
+                                            confirmLabel = "Ya, Reset",
+                                            isDestructive = true
+                                        ) {
+                                            viewModel.resetVoiceEffects(targetAudioKey = activeKey)
+                                        }
                                     },
                                     onPreviewWithEffects = {
                                         viewModel.commitEffects(targetAudioKey = activeKey, autoPlay = true)
@@ -588,16 +602,30 @@ fun LibraryScreen(
                                     },
                                     onPlayClick = { viewModel.playOrRenderTake(take) },
                                     onLoadIntoStudioClick = {
-                                        when (viewModel.loadTakeIntoStudio(take)) {
-                                            StudioTargetTab.VOICE_OVER -> onOpenInVoStudio()
-                                            StudioTargetTab.SONG -> onOpenInSongStudio()
-                                            StudioTargetTab.DUET -> onOpenInDuetStudio()
+                                        viewModel.requestConfirmation(
+                                            title = "Muat Proyek ke Studio?",
+                                            question = "Muat naskah dan pengaturan '${take.title}' ke studio aktif? Perubahan draf sebelumnya di tab tujuan akan terganti.",
+                                            detailChip = take.title,
+                                            confirmLabel = "Ya, Muat"
+                                        ) {
+                                            when (viewModel.loadTakeIntoStudio(take)) {
+                                                StudioTargetTab.VOICE_OVER -> onOpenInVoStudio()
+                                                StudioTargetTab.SONG -> onOpenInSongStudio()
+                                                StudioTargetTab.DUET -> onOpenInDuetStudio()
+                                            }
                                         }
                                     },
                                     onDownloadClick = {
-                                        viewModel.downloadOrRenderTake(take) { targetFileName, suggestedName ->
-                                            pendingSafSourceFile = targetFileName
-                                            safDownloadLauncher.launch(suggestedName)
+                                        viewModel.requestConfirmation(
+                                            title = "Unduh Proyek Audio?",
+                                            question = "Simpan '${take.title}' ke folder Download perangkat kamu?",
+                                            detailChip = take.title,
+                                            confirmLabel = "Ya, Unduh"
+                                        ) {
+                                            viewModel.downloadOrRenderTake(take) { targetFileName, suggestedName ->
+                                                pendingSafSourceFile = targetFileName
+                                                safDownloadLauncher.launch(suggestedName)
+                                            }
                                         }
                                     },
                                     onShareClick = {
@@ -626,8 +654,15 @@ fun LibraryScreen(
                                     },
                                     onAutoChordClick = if (TakeHistoryClassifier.isSongTake(take)) {
                                         {
-                                            lastChordTake = take
-                                            viewModel.generateChordsForLibraryTake(take)
+                                            viewModel.requestConfirmation(
+                                                title = "Generate Chord Lagu?",
+                                                question = "Analisis audio dan lirik '${take.title}' untuk membuat panduan chord gitar & piano?",
+                                                detailChip = take.title,
+                                                confirmLabel = "Ya, Buat Chord"
+                                            ) {
+                                                lastChordTake = take
+                                                viewModel.generateChordsForLibraryTake(take)
+                                            }
                                         }
                                     } else {
                                         null
@@ -765,7 +800,16 @@ fun LibraryScreen(
         ChordSheetBottomSheet(
             chordState = chordGenState,
             onRegenerateClick = {
-                lastChordTake?.let { viewModel.generateChordsForLibraryTake(it) }
+                lastChordTake?.let { take ->
+                    viewModel.requestConfirmation(
+                        title = "Analisis Ulang Chord?",
+                        question = "Ekstrak ulang progresi chord untuk '${take.title}'?",
+                        detailChip = take.title,
+                        confirmLabel = "Ya, Analisis"
+                    ) {
+                        viewModel.generateChordsForLibraryTake(take)
+                    }
+                }
             },
             onPlayChordClick = { chord -> viewModel.auditionSingleChord(chord) },
             onPlayProgressionClick = { sheet -> viewModel.auditionChordProgression(sheet) },

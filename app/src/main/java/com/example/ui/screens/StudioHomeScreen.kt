@@ -7,7 +7,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -73,7 +72,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -82,6 +80,8 @@ import com.example.R
 import com.example.data.model.StudioCatalog
 import com.example.data.model.VoiceProfile
 import com.example.data.model.VoiceSourceType
+import com.example.ui.components.AmbientMixerStudioPanel
+import com.example.ui.components.AsyncDrawableImage
 import com.example.ui.components.GradientPrimaryButton
 import com.example.ui.components.LivePulseDot
 import com.example.ui.components.MasterPlayerCard
@@ -116,6 +116,8 @@ fun StudioHomeScreen(
     val previewingVoiceId by viewModel.previewingVoiceId.collectAsStateWithLifecycle()
     val downloadingKey by viewModel.downloadingKey.collectAsStateWithLifecycle()
     val voiceEffectSettings by viewModel.voiceEffectSettings.collectAsStateWithLifecycle()
+    val ambientMixSettings by viewModel.ambientMixSettings.collectAsStateWithLifecycle()
+    val previewingAmbientId by viewModel.previewingAmbientId.collectAsStateWithLifecycle()
     val isProcessingEffects by viewModel.isProcessingEffects.collectAsStateWithLifecycle()
     val selectedDubbingLang by viewModel.selectedDubbingLanguage.collectAsStateWithLifecycle()
     val isDubbingTranslating by viewModel.isDubbingTranslating.collectAsStateWithLifecycle()
@@ -140,9 +142,16 @@ fun StudioHomeScreen(
     }
 
     val triggerDownload: (String, String) -> Unit = { fileName, title ->
-        viewModel.downloadAudioFile(fileName, title) { suggestedName ->
-            pendingSafSourceFile = fileName
-            safDownloadLauncher.launch(suggestedName)
+        viewModel.requestConfirmation(
+            title = "Unduh Audio WAV?",
+            question = "Simpan '$title' ke folder Download perangkat kamu?",
+            detailChip = "WAV Studio 24kHz",
+            confirmLabel = "Ya, Unduh"
+        ) {
+            viewModel.downloadAudioFile(fileName, title) { suggestedName ->
+                pendingSafSourceFile = fileName
+                safDownloadLauncher.launch(suggestedName)
+            }
         }
     }
 
@@ -169,14 +178,14 @@ fun StudioHomeScreen(
                         )
                     )
                 ),
-                shadowElevation = 8.dp,
+                shadowElevation = 2.dp,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(156.dp)
             ) {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_studio_banner),
+                    AsyncDrawableImage(
+                        resId = R.drawable.img_studio_banner,
                         contentDescription = "Studio Voice Over VoxStudio",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -217,7 +226,10 @@ fun StudioHomeScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
-                                    LivePulseDot(color = MaterialTheme.colorScheme.secondary)
+                                    LivePulseDot(
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        isActive = generationState is VoiceoverGenState.Generating
+                                    )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
                                         text = "LIVE AI STUDIO  •  WAV HD 24KHZ",
@@ -455,7 +467,20 @@ fun StudioHomeScreen(
                             style = MaterialTheme.typography.titleMedium
                         )
                         FilledTonalButton(
-                            onClick = { viewModel.polishScriptWithAi() },
+                            onClick = {
+                                if (scriptText.isBlank()) {
+                                    viewModel.polishScriptWithAi()
+                                } else {
+                                    viewModel.requestConfirmation(
+                                        title = "Sempurnakan Naskah dengan AI?",
+                                        question = "Ubah dan rapikan naskah saat ini agar lebih natural dengan gaya '${selectedEmotion.label}'?",
+                                        detailChip = "Gaya: ${selectedEmotion.label}",
+                                        confirmLabel = "Ya, Sempurnakan"
+                                    ) {
+                                        viewModel.polishScriptWithAi()
+                                    }
+                                }
+                            },
                             enabled = !isPolishing,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             colors = ButtonDefaults.filledTonalButtonColors(
@@ -609,7 +634,16 @@ fun StudioHomeScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         FilledTonalButton(
-                            onClick = { viewModel.translateScriptForDubbing() },
+                            onClick = {
+                                viewModel.requestConfirmation(
+                                    title = "Terjemahkan & Adaptasi Dubbing?",
+                                    question = "Terjemahkan naskah saat ini ke bahasa ${selectedDubbingLang.label} untuk dubbing?",
+                                    detailChip = "${selectedDubbingLang.label} (${selectedDubbingLang.nativeLabel})",
+                                    confirmLabel = "Ya, Terjemahkan"
+                                ) {
+                                    viewModel.translateScriptForDubbing()
+                                }
+                            },
                             enabled = !isDubbingTranslating && scriptText.isNotBlank(),
                             colors = ButtonDefaults.filledTonalButtonColors(
                                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
@@ -637,7 +671,16 @@ fun StudioHomeScreen(
                         }
 
                         OutlinedButton(
-                            onClick = { dubAudioLauncher.launch(arrayOf("audio/*")) },
+                            onClick = {
+                                viewModel.requestConfirmation(
+                                    title = "Dubbing dari File Audio?",
+                                    question = "Pilih file audio untuk ditranskrip dan diterjemahkan otomatis ke bahasa ${selectedDubbingLang.label}?",
+                                    detailChip = selectedDubbingLang.label,
+                                    confirmLabel = "Pilih File"
+                                ) {
+                                    dubAudioLauncher.launch(arrayOf("audio/*"))
+                                }
+                            },
                             enabled = !isDubbingTranslating,
                             modifier = Modifier
                                 .weight(1f)
@@ -786,12 +829,60 @@ fun StudioHomeScreen(
                 }
             }
 
+            Spacer(modifier = Modifier.height(14.dp))
+
+            val activeEffectTarget = playbackState.activeAudioKey
+                ?.takeUnless { it.startsWith("ambient_preview_") || it.startsWith("preview_") }
+                ?: (generationState as? VoiceoverGenState.Ready)?.localFileName
+
+            AmbientMixerStudioPanel(
+                mixSettings = ambientMixSettings,
+                previewingTrackId = previewingAmbientId,
+                activePreviewAudioKey = playbackState.activeAudioKey,
+                isPlaybackPlaying = playbackState.isPlaying,
+                hasActiveVoiceoverTake = activeEffectTarget != null,
+                isProcessingMix = isProcessingEffects,
+                onSelectTrack = { track ->
+                    viewModel.selectAmbientTrack(track)
+                },
+                onPreviewTrack = { track ->
+                    viewModel.previewAmbientTrack(track)
+                },
+                onVolumesChange = { voiceVol, bgVol, ducking ->
+                    viewModel.updateAmbientMixVolumes(
+                        voiceVolume = voiceVol,
+                        ambientVolume = bgVol,
+                        autoDucking = ducking
+                    )
+                },
+                onApplyMixToTake = {
+                    val activeKey = activeEffectTarget ?: return@AmbientMixerStudioPanel
+                    viewModel.applyAmbientMixToTake(
+                        targetAudioKey = activeKey,
+                        autoPlay = true
+                    )
+                },
+                onResetMix = {
+                    viewModel.resetAmbientMix(targetAudioKey = activeEffectTarget)
+                }
+            )
+
             Spacer(modifier = Modifier.height(18.dp))
 
             val isGenerating = generationState is VoiceoverGenState.Generating
             val canGenerate = !isGenerating && scriptText.isNotBlank()
             GradientPrimaryButton(
-                onClick = { viewModel.generateVoiceover() },
+                onClick = {
+                    val previewTitle = takeTitle.trim().ifEmpty { "Voiceover ${selectedVoice.displayName}" }
+                    viewModel.requestConfirmation(
+                        title = "Generate Voice Over?",
+                        question = "Render audio '$previewTitle' menggunakan suara ${selectedVoice.displayName} (${selectedEmotion.label})?",
+                        detailChip = "${selectedVoice.displayName} • ${selectedEmotion.label}",
+                        confirmLabel = "Ya, Generate"
+                    ) {
+                        viewModel.generateVoiceover()
+                    }
+                },
                 enabled = canGenerate,
                 modifier = Modifier.testTag("generate_vo_button")
             ) {
@@ -982,8 +1073,28 @@ fun StudioHomeScreen(
                 }
             }
 
-            val activeEffectTarget = playbackState.activeAudioKey
-                ?: (generationState as? VoiceoverGenState.Ready)?.localFileName
+            if (playbackState.activeAudioKey != null) {
+                val activeKey = playbackState.activeAudioKey.orEmpty()
+                Spacer(modifier = Modifier.height(16.dp))
+                MasterPlayerCard(
+                    playbackState = playbackState,
+                    onTogglePlayPause = { viewModel.togglePlayPause() },
+                    onSeek = { viewModel.seekTo(it) },
+                    onDownloadClick = {
+                        triggerDownload(activeKey, playbackState.title)
+                    },
+                    isDownloading = downloadingKey == activeKey,
+                    onShareClick = {
+                        val shareIntent = viewModel.buildShareIntent(activeKey, playbackState.title)
+                        if (shareIntent != null) {
+                            context.startActivity(Intent.createChooser(shareIntent, "Bagikan Audio Voice Over"))
+                        }
+                    },
+                    onTrimExportClick = {
+                        viewModel.openTrimAndExportSheet(activeKey, playbackState.title)
+                    }
+                )
+            }
 
             if (activeEffectTarget != null) {
                 Spacer(modifier = Modifier.height(16.dp))
@@ -1010,7 +1121,14 @@ fun StudioHomeScreen(
                         viewModel.applyEffectPreset(preset, targetAudioKey = activeEffectTarget)
                     },
                     onResetEffects = {
-                        viewModel.resetVoiceEffects(targetAudioKey = activeEffectTarget)
+                        viewModel.requestConfirmation(
+                            title = "Reset Efek Suara?",
+                            question = "Kembalikan semua slider Pitch, Formant, Reverb, dan Echo ke pengaturan standar?",
+                            confirmLabel = "Ya, Reset",
+                            isDestructive = true
+                        ) {
+                            viewModel.resetVoiceEffects(targetAudioKey = activeEffectTarget)
+                        }
                     },
                     onPreviewWithEffects = {
                         viewModel.commitEffects(targetAudioKey = activeEffectTarget, autoPlay = true)
@@ -1024,32 +1142,18 @@ fun StudioHomeScreen(
                     },
                     activeClonedVoiceName = activeClonedName,
                     onSaveTuningToClonedVoice = if (activeClonedName != null) {
-                        { viewModel.applyCloningTuningToActiveProfile(preferSongVoice = false) }
+                        {
+                            viewModel.requestConfirmation(
+                                title = "Simpan Kalibrasi Kloning?",
+                                question = "Simpan tuning pitch saat ini secara permanen ke profil suara '$activeClonedName'?",
+                                detailChip = activeClonedName,
+                                confirmLabel = "Ya, Simpan"
+                            ) {
+                                viewModel.applyCloningTuningToActiveProfile(preferSongVoice = false)
+                            }
+                        }
                     } else {
                         null
-                    }
-                )
-            }
-
-            if (playbackState.activeAudioKey != null) {
-                val activeKey = playbackState.activeAudioKey.orEmpty()
-                Spacer(modifier = Modifier.height(16.dp))
-                MasterPlayerCard(
-                    playbackState = playbackState,
-                    onTogglePlayPause = { viewModel.togglePlayPause() },
-                    onSeek = { viewModel.seekTo(it) },
-                    onDownloadClick = {
-                        triggerDownload(activeKey, playbackState.title)
-                    },
-                    isDownloading = downloadingKey == activeKey,
-                    onShareClick = {
-                        val shareIntent = viewModel.buildShareIntent(activeKey, playbackState.title)
-                        if (shareIntent != null) {
-                            context.startActivity(Intent.createChooser(shareIntent, "Bagikan Audio Voice Over"))
-                        }
-                    },
-                    onTrimExportClick = {
-                        viewModel.openTrimAndExportSheet(activeKey, playbackState.title)
                     }
                 )
             }

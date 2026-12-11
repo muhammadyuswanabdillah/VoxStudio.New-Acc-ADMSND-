@@ -68,7 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -136,9 +136,16 @@ fun DuetStudioScreen(
     }
 
     val triggerDownload: (String, String) -> Unit = { fileName, title ->
-        viewModel.downloadAudioFile(fileName, title) { suggestedName ->
-            pendingSafSourceFile = fileName
-            safDownloadLauncher.launch(suggestedName)
+        viewModel.requestConfirmation(
+            title = "Unduh Audio Duet (WAV)?",
+            question = "Simpan audio duet '$title' ke folder Download perangkat kamu?",
+            detailChip = "WAV Studio Master",
+            confirmLabel = "Ya, Unduh"
+        ) {
+            viewModel.downloadAudioFile(fileName, title) { suggestedName ->
+                pendingSafSourceFile = fileName
+                safDownloadLauncher.launch(suggestedName)
+            }
         }
     }
 
@@ -172,23 +179,24 @@ fun DuetStudioScreen(
                         )
                     )
                 ),
-                tonalElevation = 6.dp,
-                shadowElevation = 8.dp,
+                tonalElevation = 4.dp,
+                shadowElevation = 2.dp,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .drawBehind {
-                            drawCircle(
-                                brush = Brush.radialGradient(
-                                    colors = listOf(secondaryGlow.copy(alpha = 0.20f), Color.Transparent),
-                                    center = Offset(size.width * 0.85f, size.height * 0.25f),
-                                    radius = size.width * 0.55f
-                                ),
-                                center = Offset(size.width * 0.85f, size.height * 0.25f),
-                                radius = size.width * 0.55f
+                        .drawWithCache {
+                            val center = Offset(size.width * 0.85f, size.height * 0.25f)
+                            val radius = (size.width * 0.55f).coerceAtLeast(1f)
+                            val brush = Brush.radialGradient(
+                                colors = listOf(secondaryGlow.copy(alpha = 0.20f), Color.Transparent),
+                                center = center,
+                                radius = radius
                             )
+                            onDrawBehind {
+                                drawCircle(brush = brush, center = center, radius = radius)
+                            }
                         }
                         .padding(18.dp)
                 ) {
@@ -551,7 +559,20 @@ fun DuetStudioScreen(
                                 .testTag("duet_topic_input")
                         )
                         FilledTonalButton(
-                            onClick = { viewModel.composeDuetWithAi() },
+                            onClick = {
+                                if (duetTopicDraft.isBlank()) {
+                                    viewModel.composeDuetWithAi()
+                                } else {
+                                    viewModel.requestConfirmation(
+                                        title = "Buat Naskah Duet AI?",
+                                        question = "Susun dialog atau lirik duet otomatis untuk ${speakerA.displayName} dan ${speakerB.displayName}?",
+                                        detailChip = "${speakerA.displayName} × ${speakerB.displayName}",
+                                        confirmLabel = "Ya, Buat Naskah"
+                                    ) {
+                                        viewModel.composeDuetWithAi()
+                                    }
+                                }
+                            },
                             enabled = !isComposingDuet && !isGenerating,
                             colors = ButtonDefaults.filledTonalButtonColors(
                                 containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -751,7 +772,18 @@ fun DuetStudioScreen(
             val hasNonEmptyTurn = duetTurns.any { it.text.isNotBlank() }
             val canGenerate = !isGenerating && hasNonEmptyTurn
             GradientPrimaryButton(
-                onClick = { viewModel.generateDuetAudio() },
+                onClick = {
+                    val activeTurns = duetTurns.count { it.text.isNotBlank() }
+                    val modeLabel = if (duetMode == DuetMode.SONG_DUET) "Lagu Duet" else "Dialog Duet"
+                    viewModel.requestConfirmation(
+                        title = "Generate $modeLabel?",
+                        question = "Render $activeTurns giliran suara antara ${speakerA.displayName} dan ${speakerB.displayName} menjadi satu audio?",
+                        detailChip = "$modeLabel • $activeTurns bagian",
+                        confirmLabel = "Ya, Generate"
+                    ) {
+                        viewModel.generateDuetAudio()
+                    }
+                },
                 enabled = canGenerate,
                 accentPair = Pair(
                     MaterialTheme.colorScheme.secondary,
@@ -924,6 +956,29 @@ fun DuetStudioScreen(
                 }
             }
 
+            if (playbackState.activeAudioKey != null) {
+                val activeKey = playbackState.activeAudioKey.orEmpty()
+                Spacer(modifier = Modifier.height(16.dp))
+                MasterPlayerCard(
+                    playbackState = playbackState,
+                    onTogglePlayPause = { viewModel.togglePlayPause() },
+                    onSeek = { viewModel.seekTo(it) },
+                    onDownloadClick = {
+                        triggerDownload(activeKey, playbackState.title)
+                    },
+                    isDownloading = downloadingKey == activeKey,
+                    onShareClick = {
+                        val shareIntent = viewModel.buildShareIntent(activeKey, playbackState.title)
+                        if (shareIntent != null) {
+                            context.startActivity(Intent.createChooser(shareIntent, "Bagikan Audio Duet"))
+                        }
+                    },
+                    onTrimExportClick = {
+                        viewModel.openTrimAndExportSheet(activeKey, playbackState.title)
+                    }
+                )
+            }
+
             val activeEffectTarget = playbackState.activeAudioKey
                 ?: (duetGenState as? DuetGenState.Ready)?.localFileName
 
@@ -951,7 +1006,14 @@ fun DuetStudioScreen(
                         viewModel.applyEffectPreset(preset, targetAudioKey = activeEffectTarget)
                     },
                     onResetEffects = {
-                        viewModel.resetVoiceEffects(targetAudioKey = activeEffectTarget)
+                        viewModel.requestConfirmation(
+                            title = "Reset Efek Suara?",
+                            question = "Kembalikan semua slider Pitch, Formant, Reverb, dan Echo ke pengaturan standar?",
+                            confirmLabel = "Ya, Reset",
+                            isDestructive = true
+                        ) {
+                            viewModel.resetVoiceEffects(targetAudioKey = activeEffectTarget)
+                        }
                     },
                     onPreviewWithEffects = {
                         viewModel.commitEffects(targetAudioKey = activeEffectTarget, autoPlay = true)
@@ -962,29 +1024,6 @@ fun DuetStudioScreen(
                             enhanceClarity = clarity,
                             targetAudioKey = activeEffectTarget
                         )
-                    }
-                )
-            }
-
-            if (playbackState.activeAudioKey != null) {
-                val activeKey = playbackState.activeAudioKey.orEmpty()
-                Spacer(modifier = Modifier.height(16.dp))
-                MasterPlayerCard(
-                    playbackState = playbackState,
-                    onTogglePlayPause = { viewModel.togglePlayPause() },
-                    onSeek = { viewModel.seekTo(it) },
-                    onDownloadClick = {
-                        triggerDownload(activeKey, playbackState.title)
-                    },
-                    isDownloading = downloadingKey == activeKey,
-                    onShareClick = {
-                        val shareIntent = viewModel.buildShareIntent(activeKey, playbackState.title)
-                        if (shareIntent != null) {
-                            context.startActivity(Intent.createChooser(shareIntent, "Bagikan Audio Duet"))
-                        }
-                    },
-                    onTrimExportClick = {
-                        viewModel.openTrimAndExportSheet(activeKey, playbackState.title)
                     }
                 )
             }

@@ -116,6 +116,34 @@ data class VoiceEffectPreset(
     val settings: VoiceEffectSettings
 )
 
+enum class AmbientCategory(val label: String) {
+    ALL("Semua"),
+    AMBIENCE("Ambience"),
+    CINEMATIC("Sinematik"),
+    SFX("Efek SFX")
+}
+
+data class AmbientTrackPreset(
+    val id: String,
+    val title: String,
+    val category: AmbientCategory,
+    val subtitle: String,
+    val defaultMixLevel: Float,
+    val recommendedDucking: Boolean,
+    val durationHintLabel: String,
+    val badgeLabel: String
+)
+
+data class AmbientMixSettings(
+    val trackId: String = "none",
+    val voiceVolume: Float = 1.0f,
+    val ambientVolume: Float = 0.32f,
+    val autoDucking: Boolean = true
+) {
+    val isActive: Boolean
+        get() = trackId != "none" || kotlin.math.abs(voiceVolume - 1.0f) >= 0.02f
+}
+
 enum class SongVoiceSourceMode {
     TEMPLATE,
     UPLOAD,
@@ -400,6 +428,139 @@ object StudioCatalog {
         DubbingLanguage("zh", "Mandarin", "中文", "Natural Mandarin Chinese broadcast dubbing"),
         DubbingLanguage("es", "Spanyol", "Español", "Natural Latin/Neutral Spanish dubbing"),
         DubbingLanguage("fr", "Prancis", "Français", "Natural Parisian French dubbing")
+    )
+
+    val ambientTracks: List<AmbientTrackPreset> = listOf(
+        AmbientTrackPreset(
+            id = "none",
+            title = "Tanpa Latar (Dry)",
+            category = AmbientCategory.ALL,
+            subtitle = "Vokal studio murni tanpa suara latar",
+            defaultMixLevel = 0f,
+            recommendedDucking = false,
+            durationHintLabel = "Murni",
+            badgeLabel = "Dry"
+        ),
+        AmbientTrackPreset(
+            id = "rain_window",
+            title = "Hujan & Jendela",
+            category = AmbientCategory.AMBIENCE,
+            subtitle = "Rintik hujan lembut & suasana kamar tenang",
+            defaultMixLevel = 0.34f,
+            recommendedDucking = true,
+            durationHintLabel = "Loop Halus",
+            badgeLabel = "Relaks"
+        ),
+        AmbientTrackPreset(
+            id = "office_chatter",
+            title = "Suasana Kantor & Kafe",
+            category = AmbientCategory.AMBIENCE,
+            subtitle = "Obrolan ruang kerja lembut & ketikan keyboard",
+            defaultMixLevel = 0.30f,
+            recommendedDucking = true,
+            durationHintLabel = "Loop Halus",
+            badgeLabel = "Kantor"
+        ),
+        AmbientTrackPreset(
+            id = "night_forest",
+            title = "Hutan Malam & Angin",
+            category = AmbientCategory.AMBIENCE,
+            subtitle = "Desir angin malam & suara jangkrik alami",
+            defaultMixLevel = 0.32f,
+            recommendedDucking = true,
+            durationHintLabel = "Loop Halus",
+            badgeLabel = "Alam"
+        ),
+        AmbientTrackPreset(
+            id = "ocean_waves",
+            title = "Ombak Pantai Tenang",
+            category = AmbientCategory.AMBIENCE,
+            subtitle = "Alunan ombak laut pelan untuk narasi & meditasi",
+            defaultMixLevel = 0.35f,
+            recommendedDucking = true,
+            durationHintLabel = "Loop Halus",
+            badgeLabel = "Pantai"
+        ),
+        AmbientTrackPreset(
+            id = "cozy_fireplace",
+            title = "Perapian Hangat",
+            category = AmbientCategory.AMBIENCE,
+            subtitle = "Gemeretak api kayu hangat untuk storytelling",
+            defaultMixLevel = 0.30f,
+            recommendedDucking = true,
+            durationHintLabel = "Loop Halus",
+            badgeLabel = "Hangat"
+        ),
+        AmbientTrackPreset(
+            id = "cinematic_drone",
+            title = "Drone Sinematik Dalam",
+            category = AmbientCategory.CINEMATIC,
+            subtitle = "Pad bass atmosferik untuk dokumenter & trailer",
+            defaultMixLevel = 0.36f,
+            recommendedDucking = true,
+            durationHintLabel = "Atmosfer",
+            badgeLabel = "Epik"
+        ),
+        AmbientTrackPreset(
+            id = "suspense_pulse",
+            title = "Ketegangan Misteri",
+            category = AmbientCategory.CINEMATIC,
+            subtitle = "Detak sub gelap & ketegangan sinematik",
+            defaultMixLevel = 0.34f,
+            recommendedDucking = true,
+            durationHintLabel = "75 BPM",
+            badgeLabel = "Misteri"
+        ),
+        AmbientTrackPreset(
+            id = "uplifting_pad",
+            title = "Pad Inspirasi Hangat",
+            category = AmbientCategory.CINEMATIC,
+            subtitle = "Harmoni hangat untuk presentasi & iklan brand",
+            defaultMixLevel = 0.32f,
+            recommendedDucking = true,
+            durationHintLabel = "Harmonis",
+            badgeLabel = "Inspirasi"
+        ),
+        AmbientTrackPreset(
+            id = "sfx_whoosh",
+            title = "Transisi Whoosh",
+            category = AmbientCategory.SFX,
+            subtitle = "Sapu angin pembuka transisi konten & podcast",
+            defaultMixLevel = 0.45f,
+            recommendedDucking = false,
+            durationHintLabel = "Intro SFX",
+            badgeLabel = "Whoosh"
+        ),
+        AmbientTrackPreset(
+            id = "sfx_chime",
+            title = "Chime Studio Jernih",
+            category = AmbientCategory.SFX,
+            subtitle = "Dentingan lonceng pembuka segmen & intro",
+            defaultMixLevel = 0.42f,
+            recommendedDucking = false,
+            durationHintLabel = "Intro SFX",
+            badgeLabel = "Chime"
+        ),
+        AmbientTrackPreset(
+            id = "sfx_lofi_crackle",
+            title = "Vinyl Lo-Fi Crackle",
+            category = AmbientCategory.SFX,
+            subtitle = "Tekstur piringan hitam hangat bergaya retro",
+            defaultMixLevel = 0.28f,
+            recommendedDucking = true,
+            durationHintLabel = "Tekstur",
+            badgeLabel = "Retro"
+        ),
+        AmbientTrackPreset(
+            id = "sfx_clock_tick",
+            title = "Detak Jam Fokus",
+            category = AmbientCategory.SFX,
+            subtitle = "Irama detik jam presisi untuk intro berita/kuis",
+            defaultMixLevel = 0.30f,
+            recommendedDucking = true,
+            durationHintLabel = "Ritmik",
+            badgeLabel = "Timer"
+        )
     )
 
     val allowedBaseVoiceIds: Set<String> = templateVoices.map { it.baseVoiceId }.toSet()

@@ -1,16 +1,27 @@
 package com.example.ui.components
 
+import android.graphics.BitmapFactory
+import androidx.annotation.DrawableRes
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -22,6 +33,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,22 +42,30 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Equalizer
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Forward5
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.Replay5
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.SurroundSound
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,7 +76,9 @@ import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -72,25 +94,48 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.example.audio.PlaybackState
 import com.example.data.model.ExportAudioFormat
 import com.example.data.model.StudioCatalog
@@ -98,6 +143,9 @@ import com.example.data.model.VoiceEffectPreset
 import com.example.data.model.VoiceEffectSettings
 import com.example.data.model.VoiceSourceType
 import com.example.ui.theme.StudioThemeOption
+import com.example.ui.viewmodel.ActionConfirmationRequest
+import com.example.ui.viewmodel.ProcessNotificationState
+import com.example.ui.viewmodel.ProcessPhase
 import com.example.ui.viewmodel.TrimExportTarget
 import java.util.Locale
 import kotlin.math.abs
@@ -109,6 +157,46 @@ fun formatTimecode(ms: Int): String {
     val minutes = totalSeconds / 60
     val seconds = totalSeconds % 60
     return String.format(Locale.US, "%02d:%02d", minutes, seconds)
+}
+
+@Composable
+fun AsyncDrawableImage(
+    @DrawableRes resId: Int,
+    contentDescription: String?,
+    contentScale: ContentScale = ContentScale.Crop,
+    modifier: Modifier = Modifier
+) {
+    if (LocalInspectionMode.current) {
+        Image(
+            painter = painterResource(id = resId),
+            contentDescription = contentDescription,
+            contentScale = contentScale,
+            modifier = modifier
+        )
+        return
+    }
+    val context = LocalContext.current.applicationContext
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = resId) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val opts = BitmapFactory.Options().apply {
+                    inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                }
+                BitmapFactory.decodeResource(context.resources, resId, opts)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    val loaded = bitmap
+    if (loaded != null) {
+        Image(
+            bitmap = loaded,
+            contentDescription = contentDescription,
+            contentScale = contentScale,
+            modifier = modifier
+        )
+    } else {
+        Box(modifier = modifier.background(MaterialTheme.colorScheme.surfaceContainer))
+    }
 }
 
 @Composable
@@ -125,34 +213,33 @@ fun StudioAtmosphericBackground(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .drawBehind {
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(primaryGlow, Color.Transparent),
-                        center = Offset(size.width * 0.12f, size.height * 0.08f),
-                        radius = size.maxDimension * 0.55f
-                    ),
-                    center = Offset(size.width * 0.12f, size.height * 0.08f),
-                    radius = size.maxDimension * 0.55f
+            .drawWithCache {
+                val c1 = Offset(size.width * 0.12f, size.height * 0.08f)
+                val r1 = (size.maxDimension * 0.55f).coerceAtLeast(1f)
+                val b1 = Brush.radialGradient(
+                    colors = listOf(primaryGlow, Color.Transparent),
+                    center = c1,
+                    radius = r1
                 )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(secondaryGlow, Color.Transparent),
-                        center = Offset(size.width * 0.90f, size.height * 0.24f),
-                        radius = size.maxDimension * 0.50f
-                    ),
-                    center = Offset(size.width * 0.90f, size.height * 0.24f),
-                    radius = size.maxDimension * 0.50f
+                val c2 = Offset(size.width * 0.90f, size.height * 0.24f)
+                val r2 = (size.maxDimension * 0.50f).coerceAtLeast(1f)
+                val b2 = Brush.radialGradient(
+                    colors = listOf(secondaryGlow, Color.Transparent),
+                    center = c2,
+                    radius = r2
                 )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(tertiaryGlow, Color.Transparent),
-                        center = Offset(size.width * 0.50f, size.height * 0.92f),
-                        radius = size.maxDimension * 0.45f
-                    ),
-                    center = Offset(size.width * 0.50f, size.height * 0.92f),
-                    radius = size.maxDimension * 0.45f
+                val c3 = Offset(size.width * 0.50f, size.height * 0.92f)
+                val r3 = (size.maxDimension * 0.45f).coerceAtLeast(1f)
+                val b3 = Brush.radialGradient(
+                    colors = listOf(tertiaryGlow, Color.Transparent),
+                    center = c3,
+                    radius = r3
                 )
+                onDrawBehind {
+                    drawCircle(brush = b1, center = c1, radius = r1)
+                    drawCircle(brush = b2, center = c2, radius = r2)
+                    drawCircle(brush = b3, center = c3, radius = r3)
+                }
             },
         content = content
     )
@@ -161,26 +248,38 @@ fun StudioAtmosphericBackground(
 @Composable
 fun LivePulseDot(
     color: Color,
-    isActive: Boolean = true,
+    isActive: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "pulseDot")
-    val pulse by infiniteTransition.animateFloat(
-        initialValue = 0.65f,
-        targetValue = 1.2f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulseDotScale"
-    )
-    Box(
-        modifier = modifier
-            .size(8.dp)
-            .scale(if (isActive) pulse else 1f)
-            .clip(CircleShape)
-            .background(color)
-    )
+    if (isActive) {
+        val infiniteTransition = rememberInfiniteTransition(label = "pulseDot")
+        val pulse by infiniteTransition.animateFloat(
+            initialValue = 0.72f,
+            targetValue = 1.18f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(900, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "pulseDotScale"
+        )
+        Box(
+            modifier = modifier
+                .size(8.dp)
+                .graphicsLayer {
+                    scaleX = pulse
+                    scaleY = pulse
+                }
+                .clip(CircleShape)
+                .background(color)
+        )
+    } else {
+        Box(
+            modifier = modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(color)
+        )
+    }
 }
 
 @Composable
@@ -211,8 +310,8 @@ fun GradientPrimaryButton(
         shape = shape,
         color = Color.Transparent,
         border = BorderStroke(1.dp, borderColor),
-        tonalElevation = if (enabled) 6.dp else 0.dp,
-        shadowElevation = if (enabled) 8.dp else 0.dp,
+        tonalElevation = if (enabled) 4.dp else 0.dp,
+        shadowElevation = if (enabled) 2.dp else 0.dp,
         modifier = modifier
             .fillMaxWidth()
             .height(56.dp)
@@ -286,58 +385,285 @@ fun StudioWaveformVisualizer(
     isPlaying: Boolean,
     accentColor: Color,
     trackColor: Color,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    activeRangeStart: Float = 0f,
+    durationMs: Int = 0,
+    liveLevel: Float = 0f,
+    interactive: Boolean = false,
+    onScrubSeek: ((Float) -> Unit)? = null,
+    onScrubStateChanged: ((Boolean, Float) -> Unit)? = null
 ) {
     val secondaryAccent = MaterialTheme.colorScheme.primary
-    val infiniteTransition = rememberInfiniteTransition(label = "waveform")
-    val pulsePhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2 * Math.PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "pulsePhase"
-    )
+    val playheadHighlight = MaterialTheme.colorScheme.tertiary
+    val surfaceBackdrop = MaterialTheme.colorScheme.surfaceContainerLowest
+    val outlineBorder = MaterialTheme.colorScheme.outlineVariant
+    val thumbCore = MaterialTheme.colorScheme.surface
+    val haptic = LocalHapticFeedback.current
 
-    val displayBars = if (bars.isNotEmpty()) bars else List(40) { idx ->
-        0.25f + 0.45f * kotlin.math.abs(sin(idx * 0.45f))
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubFraction by remember { mutableFloatStateOf(progressFraction.coerceIn(0f, 1f)) }
+    var containerWidthPx by remember { mutableIntStateOf(0) }
+    var pillWidthPx by remember { mutableIntStateOf(0) }
+
+    val latestSeek by rememberUpdatedState(onScrubSeek)
+    val latestScrubState by rememberUpdatedState(onScrubStateChanged)
+    val effectiveProgress = if (isScrubbing) scrubFraction else progressFraction.coerceIn(0f, 1f)
+
+    val pulsePhase = if (isPlaying && !isScrubbing) {
+        val infiniteTransition = rememberInfiniteTransition(label = "waveform")
+        val animated by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2 * Math.PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "pulsePhase"
+        )
+        animated
+    } else {
+        0f
     }
 
-    Canvas(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(58.dp)
-    ) {
-        val count = displayBars.size
-        if (count == 0) return@Canvas
-        val gap = 4.dp.toPx()
-        val barWidth = ((size.width - gap * (count - 1)) / count).coerceAtLeast(2.5f)
-        val centerY = size.height / 2f
+    val handleScale by animateFloatAsState(
+        targetValue = if (isScrubbing) 1.45f else 1f,
+        animationSpec = spring(stiffness = 480f),
+        label = "playheadHandleScale"
+    )
 
-        displayBars.forEachIndexed { index, rawAmp ->
-            val animBoost = if (isPlaying) {
-                0.84f + 0.28f * sin(pulsePhase + index * 0.45f)
-            } else {
-                1f
-            }
-            val barFraction = (index.toFloat() / count.toFloat())
-            val isActive = barFraction <= progressFraction
-            val barHeight = (size.height * (rawAmp * animBoost).coerceIn(0.14f, 0.96f))
-            val x = index * (barWidth + gap)
-            val top = centerY - barHeight / 2f
-            val barColor = if (isActive) {
-                lerp(secondaryAccent, accentColor, barFraction)
-            } else {
-                trackColor
-            }
+    val displayBars = remember(bars) {
+        if (bars.isNotEmpty()) bars else List(56) { idx ->
+            0.24f + 0.46f * abs(sin(idx * 0.42f))
+        }
+    }
 
-            drawRoundRect(
-                color = barColor,
-                topLeft = Offset(x, top),
-                size = Size(barWidth, barHeight),
-                cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
-            )
+    val density = LocalDensity.current
+    val horizontalInsetPx = remember(density) { with(density) { 10.dp.toPx() } }
+
+    fun xToFraction(xPx: Float, widthPx: Float): Float {
+        val usable = (widthPx - horizontalInsetPx * 2f).coerceAtLeast(1f)
+        return ((xPx - horizontalInsetPx) / usable).coerceIn(0f, 1f)
+    }
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        if (interactive && durationMs > 0) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(26.dp)
+            ) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = isScrubbing,
+                    enter = fadeIn(tween(120)),
+                    exit = fadeOut(tween(160))
+                ) {
+                    val previewMs = (scrubFraction * durationMs).toInt().coerceIn(0, durationMs)
+                    val targetX = horizontalInsetPx +
+                        ((containerWidthPx - horizontalInsetPx * 2f).coerceAtLeast(0f) * scrubFraction)
+                    val offsetX = (targetX - pillWidthPx / 2f)
+                        .toInt()
+                        .coerceIn(0, (containerWidthPx - pillWidthPx).coerceAtLeast(0))
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, playheadHighlight.copy(alpha = 0.6f)),
+                        modifier = Modifier
+                            .offset { IntOffset(offsetX, 0) }
+                            .onSizeChanged { pillWidthPx = it.width }
+                    ) {
+                        Text(
+                            text = "${formatTimecode(previewMs)} / ${formatTimecode(durationMs)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        val interactiveModifier = if (interactive && onScrubSeek != null) {
+            Modifier
+                .testTag("interactive_waveform_scrubber")
+                .semantics {
+                    contentDescription = "Gelombang audio interaktif untuk memutar dan menggeser posisi audio"
+                    progressBarRangeInfo = ProgressBarRangeInfo(effectiveProgress, 0f..1f)
+                    setProgress { target ->
+                        val clamped = target.coerceIn(0f, 1f)
+                        latestSeek?.invoke(clamped)
+                        true
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectTapGestures { offset ->
+                        val frac = xToFraction(offset.x, size.width.toFloat())
+                        scrubFraction = frac
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestSeek?.invoke(frac)
+                    }
+                }
+                .pointerInput(Unit) {
+                    var lastLiveSeekMs = 0L
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            val frac = xToFraction(offset.x, size.width.toFloat())
+                            isScrubbing = true
+                            scrubFraction = frac
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            latestScrubState?.invoke(true, frac)
+                            lastLiveSeekMs = System.currentTimeMillis()
+                            latestSeek?.invoke(frac)
+                        },
+                        onHorizontalDrag = { change, _ ->
+                            change.consume()
+                            val frac = xToFraction(change.position.x, size.width.toFloat())
+                            scrubFraction = frac
+                            latestScrubState?.invoke(true, frac)
+                            val now = System.currentTimeMillis()
+                            if (now - lastLiveSeekMs >= 80L) {
+                                lastLiveSeekMs = now
+                                latestSeek?.invoke(frac)
+                            }
+                        },
+                        onDragEnd = {
+                            val finalFrac = scrubFraction
+                            isScrubbing = false
+                            latestScrubState?.invoke(false, finalFrac)
+                            latestSeek?.invoke(finalFrac)
+                        },
+                        onDragCancel = {
+                            val finalFrac = scrubFraction
+                            isScrubbing = false
+                            latestScrubState?.invoke(false, finalFrac)
+                            latestSeek?.invoke(finalFrac)
+                        }
+                    )
+                }
+        } else {
+            Modifier
+        }
+
+        val deckShape = RoundedCornerShape(14.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (interactive) 88.dp else 58.dp)
+                .then(
+                    if (interactive) {
+                        Modifier
+                            .clip(deckShape)
+                            .background(surfaceBackdrop.copy(alpha = 0.78f))
+                            .border(
+                                width = 1.dp,
+                                color = if (isScrubbing) {
+                                    playheadHighlight.copy(alpha = 0.75f)
+                                } else {
+                                    outlineBorder.copy(alpha = 0.7f)
+                                },
+                                shape = deckShape
+                            )
+                    } else {
+                        Modifier
+                    }
+                )
+                .onSizeChanged { containerWidthPx = it.width }
+                .then(interactiveModifier)
+        ) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = if (interactive) 10.dp else 0.dp, vertical = if (interactive) 8.dp else 2.dp)
+            ) {
+                val count = displayBars.size
+                if (count == 0) return@Canvas
+                val gap = (if (count > 52) 2.5.dp else 3.5.dp).toPx()
+                val barWidth = ((size.width - gap * (count - 1)) / count).coerceAtLeast(2f)
+                val centerY = size.height / 2f
+                val playheadX = (size.width * effectiveProgress).coerceIn(0f, size.width)
+                val energyFactor = if (isPlaying && !isScrubbing) {
+                    0.82f + 0.34f * liveLevel.coerceIn(0f, 1f)
+                } else {
+                    1f
+                }
+
+                if (interactive) {
+                    drawLine(
+                        color = outlineBorder.copy(alpha = 0.45f),
+                        start = Offset(0f, centerY),
+                        end = Offset(size.width, centerY),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                }
+
+                displayBars.forEachIndexed { index, rawAmp ->
+                    val barFraction = if (count > 1) index.toFloat() / (count - 1).toFloat() else 0f
+                    val distFromHead = abs(barFraction - effectiveProgress)
+                    val headProximity = (1f - (distFromHead / 0.10f)).coerceIn(0f, 1f)
+                    val animBoost = if (isPlaying && !isScrubbing) {
+                        val ripple = 0.90f + 0.22f * sin(pulsePhase + index * 0.48f)
+                        ripple * (1f + headProximity * 0.20f * energyFactor)
+                    } else if (isScrubbing) {
+                        1f + headProximity * 0.22f
+                    } else {
+                        1f
+                    }
+
+                    val inActiveRange = barFraction in activeRangeStart..effectiveProgress
+                    val barHeight = (size.height * (rawAmp * animBoost).coerceIn(0.14f, 0.96f))
+                    val x = index * (barWidth + gap)
+                    val top = centerY - barHeight / 2f
+                    val basePlayedColor = lerp(secondaryAccent, accentColor, barFraction)
+                    val barColor = when {
+                        headProximity > 0.55f && (isPlaying || isScrubbing) ->
+                            lerp(basePlayedColor, playheadHighlight, 0.55f)
+                        inActiveRange -> basePlayedColor
+                        else -> trackColor
+                    }
+
+                    drawRoundRect(
+                        color = barColor,
+                        topLeft = Offset(x, top),
+                        size = Size(barWidth, barHeight),
+                        cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+                    )
+                }
+
+                if (interactive) {
+                    val needleColor = if (isScrubbing) playheadHighlight else accentColor
+                    if (isPlaying || isScrubbing) {
+                        drawRoundRect(
+                            color = needleColor.copy(alpha = if (isScrubbing) 0.28f else 0.16f),
+                            topLeft = Offset((playheadX - 6.dp.toPx()).coerceAtLeast(0f), 0f),
+                            size = Size(12.dp.toPx(), size.height),
+                            cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
+                        )
+                    }
+                    drawLine(
+                        color = needleColor,
+                        start = Offset(playheadX, 2.dp.toPx()),
+                        end = Offset(playheadX, size.height - 2.dp.toPx()),
+                        strokeWidth = (if (isScrubbing) 3.dp else 2.2.dp).toPx()
+                    )
+                    val knobRadius = 5.5.dp.toPx() * handleScale
+                    drawCircle(
+                        color = needleColor,
+                        radius = knobRadius,
+                        center = Offset(playheadX, knobRadius)
+                    )
+                    drawCircle(
+                        color = thumbCore,
+                        radius = knobRadius * 0.44f,
+                        center = Offset(playheadX, knobRadius)
+                    )
+                    drawCircle(
+                        color = needleColor,
+                        radius = knobRadius * 0.85f,
+                        center = Offset(playheadX, size.height - knobRadius * 0.85f)
+                    )
+                }
+            }
         }
     }
 }
@@ -402,20 +728,33 @@ fun MasterPlayerCard(
 
     val duration = playbackState.durationMs.coerceAtLeast(1)
     val progress = (playbackState.positionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubFraction by remember { mutableFloatStateOf(progress) }
+    val displayPosMs = if (isScrubbing) {
+        (scrubFraction * duration).toInt().coerceIn(0, duration)
+    } else {
+        playbackState.positionMs
+    }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "playerOrb")
-    val orbScale by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.09f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 750, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "playerOrbScale"
-    )
+    val orbScale = if (playbackState.isPlaying) {
+        val infiniteTransition = rememberInfiniteTransition(label = "playerOrb")
+        val animated by infiniteTransition.animateFloat(
+            initialValue = 1f,
+            targetValue = 1.09f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 750, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "playerOrbScale"
+        )
+        animated
+    } else {
+        1f
+    }
 
     val primary = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.secondary
+    val tertiary = MaterialTheme.colorScheme.tertiary
 
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -429,22 +768,23 @@ fun MasterPlayerCard(
                 )
             )
         ),
-        tonalElevation = 6.dp,
-        shadowElevation = 6.dp,
+        tonalElevation = 4.dp,
+        shadowElevation = 2.dp,
         modifier = modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier
-                .drawBehind {
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(secondary.copy(alpha = 0.10f), Color.Transparent),
-                            center = Offset(size.width * 0.88f, size.height * 0.15f),
-                            radius = size.width * 0.65f
-                        ),
-                        center = Offset(size.width * 0.88f, size.height * 0.15f),
-                        radius = size.width * 0.65f
+                .drawWithCache {
+                    val center = Offset(size.width * 0.88f, size.height * 0.15f)
+                    val radius = (size.width * 0.65f).coerceAtLeast(1f)
+                    val brush = Brush.radialGradient(
+                        colors = listOf(secondary.copy(alpha = 0.10f), Color.Transparent),
+                        center = center,
+                        radius = radius
                     )
+                    onDrawBehind {
+                        drawCircle(brush = brush, center = center, radius = radius)
+                    }
                 }
                 .padding(16.dp)
         ) {
@@ -461,7 +801,10 @@ fun MasterPlayerCard(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .size(44.dp)
-                            .scale(if (playbackState.isPlaying) orbScale else 1f)
+                            .graphicsLayer {
+                                scaleX = orbScale
+                                scaleY = orbScale
+                            }
                             .clip(CircleShape)
                             .background(
                                 Brush.linearGradient(listOf(primary, secondary))
@@ -481,15 +824,33 @@ fun MasterPlayerCard(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             LivePulseDot(
-                                color = if (playbackState.isPlaying) secondary else primary,
-                                isActive = playbackState.isPlaying
+                                color = when {
+                                    isScrubbing -> tertiary
+                                    playbackState.isPlaying -> secondary
+                                    else -> primary
+                                },
+                                isActive = playbackState.isPlaying || isScrubbing
                             )
                             Text(
-                                text = if (playbackState.isPlaying) "SEDANG DIPUTAR" else "SIAP DIPUTAR",
+                                text = when {
+                                    isScrubbing -> "SCRUBBING AUDIO"
+                                    playbackState.isPlaying -> "SEDANG DIPUTAR"
+                                    else -> "SIAP DIPUTAR"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (playbackState.isPlaying) secondary else primary,
+                                color = when {
+                                    isScrubbing -> tertiary
+                                    playbackState.isPlaying -> secondary
+                                    else -> primary
+                                },
                                 fontWeight = FontWeight.Bold
                             )
+                            if (playbackState.isPlaying) {
+                                LiveEqualizerBadge(
+                                    level = playbackState.liveLevel,
+                                    color = secondary
+                                )
+                            }
                         }
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
@@ -510,7 +871,7 @@ fun MasterPlayerCard(
 
                 Spacer(modifier = Modifier.width(8.dp))
 
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (onTrimExportClick != null) {
                         FilledTonalIconButton(
                             onClick = onTrimExportClick,
@@ -571,6 +932,66 @@ fun MasterPlayerCard(
                             )
                         }
                     }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            StudioWaveformVisualizer(
+                bars = playbackState.waveform,
+                progressFraction = progress,
+                isPlaying = playbackState.isPlaying,
+                accentColor = MaterialTheme.colorScheme.secondary,
+                trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.42f),
+                durationMs = duration,
+                liveLevel = playbackState.liveLevel,
+                interactive = true,
+                onScrubSeek = { frac -> onSeek((frac * duration).toInt().coerceIn(0, duration)) },
+                onScrubStateChanged = { scrubbing, frac ->
+                    isScrubbing = scrubbing
+                    scrubFraction = frac
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("player_seek_slider")
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = formatTimecode(displayPosMs),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isScrubbing) tertiary else MaterialTheme.colorScheme.onSurface
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalIconButton(
+                        onClick = {
+                            onSeek((playbackState.positionMs - 5_000).coerceIn(0, duration))
+                        },
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface
+                        ),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("player_rewind_5s_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Replay5,
+                            contentDescription = "Mundur 5 detik"
+                        )
+                    }
+
                     FilledIconButton(
                         onClick = onTogglePlayPause,
                         colors = IconButtonDefaults.filledIconButtonColors(
@@ -578,6 +999,7 @@ fun MasterPlayerCard(
                             contentColor = MaterialTheme.colorScheme.onPrimary
                         ),
                         modifier = Modifier
+                            .size(50.dp)
                             .minimumInteractiveComponentSize()
                             .testTag("player_play_pause_button")
                     ) {
@@ -586,38 +1008,42 @@ fun MasterPlayerCard(
                             contentDescription = if (playbackState.isPlaying) "Jeda pemutaran" else "Putar audio"
                         )
                     }
+
+                    FilledTonalIconButton(
+                        onClick = {
+                            onSeek((playbackState.positionMs + 5_000).coerceIn(0, duration))
+                        },
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface
+                        ),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("player_forward_5s_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Forward5,
+                            contentDescription = "Maju 5 detik"
+                        )
+                    }
                 }
+
+                Text(
+                    text = formatTimecode(playbackState.durationMs),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
-
-            StudioWaveformVisualizer(
-                bars = playbackState.waveform,
-                progressFraction = progress,
-                isPlaying = playbackState.isPlaying,
-                accentColor = MaterialTheme.colorScheme.secondary,
-                trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-            )
-
-            Slider(
-                value = progress,
-                onValueChange = { frac -> onSeek((frac * duration).toInt()) },
-                colors = SliderDefaults.colors(
-                    thumbColor = MaterialTheme.colorScheme.secondary,
-                    activeTrackColor = MaterialTheme.colorScheme.secondary,
-                    inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("player_seek_slider")
-            )
+            Spacer(modifier = Modifier.height(6.dp))
 
             Row(
                 horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = formatTimecode(playbackState.positionMs),
+                    text = "Ketuk atau geser gelombang untuk scrub",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -631,12 +1057,32 @@ fun MasterPlayerCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.secondary
                 )
-                Text(
-                    text = formatTimecode(playbackState.durationMs),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
+        }
+    }
+}
+
+@Composable
+private fun LiveEqualizerBadge(
+    level: Float,
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    val safeLevel = level.coerceIn(0.15f, 1f)
+    Row(
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = modifier.height(12.dp)
+    ) {
+        val weights = listOf(0.55f, 0.95f, 0.72f, 1.0f, 0.62f)
+        weights.forEach { w ->
+            Box(
+                modifier = Modifier
+                    .width(2.5.dp)
+                    .height((12f * (0.25f + 0.75f * safeLevel * w)).dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(color)
+            )
         }
     }
 }
@@ -1623,7 +2069,8 @@ fun ExportAndTrimBottomSheet(
                         progressFraction = trimRange.endInclusive,
                         isPlaying = false,
                         accentColor = MaterialTheme.colorScheme.tertiary,
-                        trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                        trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                        activeRangeStart = trimRange.start
                     )
 
                     RangeSlider(
@@ -1776,5 +2223,245 @@ fun ExportAndTrimBottomSheet(
             }
         }
     }
+}
+
+@Composable
+fun ProcessNotificationBanner(
+    state: ProcessNotificationState,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val containerColor = when (state.phase) {
+        ProcessPhase.RUNNING -> MaterialTheme.colorScheme.primaryContainer
+        ProcessPhase.COMPLETED -> MaterialTheme.colorScheme.secondaryContainer
+        ProcessPhase.FAILED -> MaterialTheme.colorScheme.errorContainer
+    }
+    val contentColor = when (state.phase) {
+        ProcessPhase.RUNNING -> MaterialTheme.colorScheme.onPrimaryContainer
+        ProcessPhase.COMPLETED -> MaterialTheme.colorScheme.onSecondaryContainer
+        ProcessPhase.FAILED -> MaterialTheme.colorScheme.onErrorContainer
+    }
+    val accentColor = when (state.phase) {
+        ProcessPhase.RUNNING -> MaterialTheme.colorScheme.primary
+        ProcessPhase.COMPLETED -> MaterialTheme.colorScheme.secondary
+        ProcessPhase.FAILED -> MaterialTheme.colorScheme.error
+    }
+    val statusIcon = when (state.phase) {
+        ProcessPhase.RUNNING -> Icons.Filled.NotificationsActive
+        ProcessPhase.COMPLETED -> Icons.Filled.CheckCircle
+        ProcessPhase.FAILED -> Icons.Filled.ErrorOutline
+    }
+
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = containerColor,
+        contentColor = contentColor,
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+        tonalElevation = 4.dp,
+        shadowElevation = 2.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("process_notification_banner")
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = accentColor.copy(alpha = 0.16f),
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = statusIcon,
+                            contentDescription = state.title,
+                            tint = accentColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = state.title,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (state.phase == ProcessPhase.RUNNING && state.progressPercent != null) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = accentColor.copy(alpha = 0.2f)
+                            ) {
+                                Text(
+                                    text = "${state.progressPercent.coerceIn(0, 100)}%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = accentColor,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = state.subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = contentColor.copy(alpha = 0.88f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("process_notification_dismiss_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Tutup notifikasi proses",
+                        tint = contentColor.copy(alpha = 0.8f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            if (state.phase == ProcessPhase.RUNNING) {
+                Spacer(modifier = Modifier.height(8.dp))
+                val pct = state.progressPercent
+                if (pct != null) {
+                    LinearProgressIndicator(
+                        progress = { pct.coerceIn(0, 100) / 100f },
+                        color = accentColor,
+                        trackColor = contentColor.copy(alpha = 0.16f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(50))
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        color = accentColor,
+                        trackColor = contentColor.copy(alpha = 0.16f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(50))
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ActionConfirmationDialog(
+    request: ActionConfirmationRequest,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val accent = if (request.isDestructive) {
+        MaterialTheme.colorScheme.error
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
+    val containerAccent = if (request.isDestructive) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.primaryContainer
+    }
+    val onContainerAccent = if (request.isDestructive) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        icon = {
+            Surface(
+                shape = CircleShape,
+                color = containerAccent,
+                modifier = Modifier.size(48.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (request.isDestructive) Icons.Filled.WarningAmber else Icons.AutoMirrored.Filled.HelpOutline,
+                        contentDescription = null,
+                        tint = onContainerAccent,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+        },
+        title = {
+            Text(
+                text = request.title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (!request.detailChip.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = containerAccent.copy(alpha = 0.72f),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.35f))
+                    ) {
+                        Text(
+                            text = request.detailChip,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = onContainerAccent,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = request.question,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = accent,
+                    contentColor = if (request.isDestructive) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onPrimary
+                ),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("confirm_action_proceed_button")
+            ) {
+                Text(request.confirmLabel, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("confirm_action_cancel_button")
+            ) {
+                Text(request.cancelLabel)
+            }
+        }
+    )
 }
 

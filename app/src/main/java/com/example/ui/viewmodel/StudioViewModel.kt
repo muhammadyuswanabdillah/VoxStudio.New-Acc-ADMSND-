@@ -7,11 +7,14 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.VoiceAiService
+import com.example.audio.AmbientSoundEngine
 import com.example.audio.AudioEngine
 import com.example.audio.AudioEnhancerAndTrimProcessor
 import com.example.audio.PlaybackState
 import com.example.audio.SongAudioMixer
 import com.example.audio.UploadedAudioSample
+import com.example.data.model.AmbientMixSettings
+import com.example.data.model.AmbientTrackPreset
 import com.example.data.model.DubbingLanguage
 import com.example.data.model.DuetMode
 import com.example.data.model.DuetTurnLine
@@ -30,11 +33,14 @@ import com.example.data.model.VoiceProfile
 import com.example.data.model.VoiceSourceType
 import com.example.data.model.VoiceoverTake
 import com.example.data.repository.StudioRepository
+import com.example.notifications.NoOpProcessNotifier
+import com.example.notifications.ProcessNotifier
 import com.example.ui.screens.TakeHistoryClassifier
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -49,6 +55,15 @@ import kotlin.math.pow
 
 private const val TAG = "StudioViewModel"
 private const val STOP_TIMEOUT_MS = 5000L
+private const val NOTIF_ID_VOICEOVER = 2001
+private const val NOTIF_ID_SONG = 2002
+private const val NOTIF_ID_DUET = 2003
+private const val NOTIF_ID_CLONING = 2004
+private const val NOTIF_ID_EXPORT = 2005
+private const val NOTIF_ID_AI_TEXT = 2006
+private const val NOTIF_ID_CHORDS = 2007
+private const val NOTIF_ID_FX = 2008
+private const val NOTIF_ID_AMBIENT = 2009
 
 sealed interface DataUiState<out T> {
     data object Loading : DataUiState<Nothing>
@@ -149,11 +164,36 @@ enum class StudioTargetTab {
     DUET
 }
 
+enum class ProcessPhase {
+    RUNNING,
+    COMPLETED,
+    FAILED
+}
+
+data class ProcessNotificationState(
+    val id: Int,
+    val title: String,
+    val subtitle: String,
+    val phase: ProcessPhase,
+    val progressPercent: Int? = null
+)
+
+data class ActionConfirmationRequest(
+    val title: String,
+    val question: String,
+    val detailChip: String? = null,
+    val confirmLabel: String = "Ya, Lanjutkan",
+    val cancelLabel: String = "Batal",
+    val isDestructive: Boolean = false,
+    val onConfirm: () -> Unit
+)
+
 class StudioViewModel(
     private val repository: StudioRepository,
     private val voiceAiService: VoiceAiService,
     val audioEngine: AudioEngine,
-    private val currentUserId: String
+    private val currentUserId: String,
+    private val processNotifier: ProcessNotifier = NoOpProcessNotifier
 ) : ViewModel() {
 
     val voiceProfilesState: StateFlow<DataUiState<List<VoiceProfile>>> =
@@ -255,10 +295,17 @@ class StudioViewModel(
     private val _voiceEffectSettings = MutableStateFlow(VoiceEffectSettings())
     val voiceEffectSettings: StateFlow<VoiceEffectSettings> = _voiceEffectSettings.asStateFlow()
 
+    private val _ambientMixSettings = MutableStateFlow(AmbientMixSettings())
+    val ambientMixSettings: StateFlow<AmbientMixSettings> = _ambientMixSettings.asStateFlow()
+
+    private val _previewingAmbientId = MutableStateFlow<String?>(null)
+    val previewingAmbientId: StateFlow<String?> = _previewingAmbientId.asStateFlow()
+
     private val _isProcessingEffects = MutableStateFlow(false)
     val isProcessingEffects: StateFlow<Boolean> = _isProcessingEffects.asStateFlow()
 
     private var effectRenderJob: Job? = null
+    private var ambientPreviewJob: Job? = null
 
     private val _activeRecordingOwner = MutableStateFlow<String?>(null)
     val activeRecordingOwner: StateFlow<String?> = _activeRecordingOwner.asStateFlow()
@@ -392,8 +439,116 @@ class StudioViewModel(
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
+    private val _processNotification = MutableStateFlow<ProcessNotificationState?>(null)
+    val processNotification: StateFlow<ProcessNotificationState?> = _processNotification.asStateFlow()
+
+    private val _pendingConfirmation = MutableStateFlow<ActionConfirmationRequest?>(null)
+    val pendingConfirmation: StateFlow<ActionConfirmationRequest?> = _pendingConfirmation.asStateFlow()
+
+    private var processAutoDismissJob: Job? = null
+
     fun consumeSnackbar() {
         _snackbarMessage.value = null
+    }
+
+    fun requestConfirmation(
+        title: String,
+        question: String,
+        detailChip: String? = null,
+        confirmLabel: String = "Ya, Lanjutkan",
+        cancelLabel: String = "Batal",
+        isDestructive: Boolean = false,
+        onConfirm: () -> Unit
+    ) {
+        _pendingConfirmation.value = ActionConfirmationRequest(
+            title = title,
+            question = question,
+            detailChip = detailChip,
+            confirmLabel = confirmLabel,
+            cancelLabel = cancelLabel,
+            isDestructive = isDestructive,
+            onConfirm = onConfirm
+        )
+    }
+
+    fun confirmPendingAction() {
+        val action = _pendingConfirmation.value ?: return
+        _pendingConfirmation.value = null
+        action.onConfirm()
+    }
+
+    fun dismissPendingConfirmation() {
+        _pendingConfirmation.value = null
+    }
+
+    fun dismissProcessNotification() {
+        processAutoDismissJob?.cancel()
+        _processNotification.value = null
+    }
+
+    private fun notifyProcessRunning(
+        id: Int,
+        title: String,
+        subtitle: String,
+        progressPercent: Int? = null
+    ) {
+        processAutoDismissJob?.cancel()
+        _processNotification.value = ProcessNotificationState(
+            id = id,
+            title = title,
+            subtitle = subtitle,
+            phase = ProcessPhase.RUNNING,
+            progressPercent = progressPercent
+        )
+        processNotifier.notifyProgress(id, title, subtitle, progressPercent)
+    }
+
+    private fun notifyProcessCompleted(
+        id: Int,
+        title: String,
+        subtitle: String
+    ) {
+        processAutoDismissJob?.cancel()
+        _processNotification.value = ProcessNotificationState(
+            id = id,
+            title = title,
+            subtitle = subtitle,
+            phase = ProcessPhase.COMPLETED,
+            progressPercent = 100
+        )
+        processNotifier.notifyCompleted(id, title, subtitle)
+        processAutoDismissJob = viewModelScope.launch {
+            delay(4500L)
+            if (_processNotification.value?.id == id &&
+                _processNotification.value?.phase == ProcessPhase.COMPLETED
+            ) {
+                _processNotification.value = null
+            }
+        }
+    }
+
+    private fun notifyProcessFailed(
+        id: Int,
+        title: String,
+        subtitle: String
+    ) {
+        processAutoDismissJob?.cancel()
+        _processNotification.value = ProcessNotificationState(
+            id = id,
+            title = title,
+            subtitle = subtitle,
+            phase = ProcessPhase.FAILED,
+            progressPercent = null
+        )
+        processNotifier.notifyFailed(id, title, subtitle)
+        processAutoDismissJob = viewModelScope.launch {
+            delay(5500L)
+            if (_processNotification.value?.id == id &&
+                _processNotification.value?.phase == ProcessPhase.FAILED
+            ) {
+                _processNotification.value = null
+            }
+        }
     }
 
     fun selectTemplateVoice(template: TemplateVoice) {
@@ -443,6 +598,11 @@ class StudioViewModel(
         }
         viewModelScope.launch {
             _isPolishingScript.value = true
+            notifyProcessRunning(
+                NOTIF_ID_AI_TEXT,
+                "Menyempurnakan Naskah",
+                "Mengadaptasi gaya bicara ${_selectedEmotion.value.label}..."
+            )
             val result = voiceAiService.polishVoiceoverScript(
                 topicOrDraft = draft,
                 emotionStyle = _selectedEmotion.value.label
@@ -453,8 +613,15 @@ class StudioViewModel(
             result.onSuccess { polished ->
                 _scriptText.value = polished.take(3000)
                 _snackbarMessage.value = "Naskah disempurnakan untuk Voice Over."
+                notifyProcessCompleted(
+                    NOTIF_ID_AI_TEXT,
+                    "Naskah Disempurnakan",
+                    "Naskah Voice Over siap digunakan."
+                )
             }.onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Gagal menyempurnakan naskah."
+                val msg = err.localizedMessage ?: "Gagal menyempurnakan naskah."
+                _snackbarMessage.value = msg
+                notifyProcessFailed(NOTIF_ID_AI_TEXT, "Gagal Menyempurnakan Naskah", msg)
             }
         }
     }
@@ -475,6 +642,12 @@ class StudioViewModel(
 
         viewModelScope.launch {
             _generationState.value = VoiceoverGenState.Generating
+            notifyProcessRunning(
+                NOTIF_ID_VOICEOVER,
+                "Membuat Voice Over",
+                "Merender suara ${voice.displayName} (${emotion.label})...",
+                progressPercent = 35
+            )
             val aiResult = voiceAiService.generateVoiceoverAudio(
                 scriptText = script,
                 baseVoiceId = voice.baseVoiceId,
@@ -483,12 +656,38 @@ class StudioViewModel(
             )
 
             aiResult.onSuccess { generated ->
+                notifyProcessRunning(
+                    NOTIF_ID_VOICEOVER,
+                    "Menyimpan Voice Over",
+                    "Memproses audio WAV & sinkronisasi riwayat...",
+                    progressPercent = 80
+                )
                 val fileName = "vo_${System.currentTimeMillis()}.wav"
-                val (file, durationMs) = audioEngine.saveGeneratedAudioAsWav(
+                val (dryFile, dryDurationMs) = audioEngine.saveGeneratedAudioAsWav(
                     rawBytes = generated.audioBytes,
                     mimeType = generated.mimeType,
                     fileName = fileName
                 )
+                val activeAmbientMix = _ambientMixSettings.value
+                var playbackFile = dryFile
+                var finalDurationMs = dryDurationMs
+                if (activeAmbientMix.isActive) {
+                    notifyProcessRunning(
+                        NOTIF_ID_VOICEOVER,
+                        "Mencampur Latar Ambience",
+                        "Menyelaraskan vokal dengan ${StudioCatalog.ambientTracks.firstOrNull { it.id == activeAmbientMix.trackId }?.title ?: "Latar Audio"}...",
+                        progressPercent = 90
+                    )
+                    val mixedRes = audioEngine.applyEffectsToTake(
+                        fileName = fileName,
+                        settings = VoiceEffectSettings(),
+                        ambientMix = activeAmbientMix
+                    )
+                    mixedRes.onSuccess { (fxFile, fxDuration) ->
+                        playbackFile = fxFile
+                        finalDurationMs = fxDuration
+                    }
+                }
                 val take = VoiceoverTake(
                     userId = currentUserId,
                     title = title,
@@ -499,19 +698,34 @@ class StudioViewModel(
                     emotionPreset = emotion.id,
                     pitch = pitchVal.toDouble(),
                     speed = speedVal.toDouble(),
-                    durationMs = durationMs,
+                    durationMs = finalDurationMs,
                     audioFileName = fileName
                 )
                 val saveResult = repository.saveVoiceoverTake(take)
                 _voiceEffectSettings.value = VoiceEffectSettings()
+                val subtitleLabel = buildString {
+                    append("${voice.displayName} • ${emotion.label}")
+                    if (activeAmbientMix.trackId != "none") {
+                        val trackTitle = StudioCatalog.ambientTracks
+                            .firstOrNull { it.id == activeAmbientMix.trackId }?.title
+                        if (!trackTitle.isNullOrBlank()) {
+                            append(" • $trackTitle")
+                        }
+                    }
+                }
                 saveResult.onSuccess { docId ->
                     val savedTake = take.copy(id = docId)
                     _generationState.value = VoiceoverGenState.Ready(savedTake, fileName)
+                    notifyProcessCompleted(
+                        NOTIF_ID_VOICEOVER,
+                        "Voice Over Selesai",
+                        "'$title' (${voice.displayName}) siap diputar & diunduh."
+                    )
                     audioEngine.playFile(
                         audioKey = fileName,
-                        file = file,
+                        file = playbackFile,
                         title = title,
-                        subtitle = "${voice.displayName} • ${emotion.label}",
+                        subtitle = subtitleLabel,
                         pitch = pitchVal,
                         speed = speedVal,
                         scope = viewModelScope
@@ -519,11 +733,16 @@ class StudioViewModel(
                 }.onFailure { err ->
                     // Still allow local playback even if cloud metadata write had an issue
                     _generationState.value = VoiceoverGenState.Ready(take, fileName)
+                    notifyProcessCompleted(
+                        NOTIF_ID_VOICEOVER,
+                        "Voice Over Selesai (Lokal)",
+                        "'$title' siap diputar, sinkron cloud tertunda."
+                    )
                     audioEngine.playFile(
                         audioKey = fileName,
-                        file = file,
+                        file = playbackFile,
                         title = title,
-                        subtitle = "${voice.displayName} • ${emotion.label}",
+                        subtitle = subtitleLabel,
                         pitch = pitchVal,
                         speed = speedVal,
                         scope = viewModelScope
@@ -531,9 +750,9 @@ class StudioViewModel(
                     _snackbarMessage.value = "Audio dibuat, namun gagal sinkron ke cloud: ${err.localizedMessage}"
                 }
             }.onFailure { err ->
-                _generationState.value = VoiceoverGenState.Error(
-                    err.localizedMessage ?: "Gagal membuat suara Voice Over."
-                )
+                val msg = err.localizedMessage ?: "Gagal membuat suara Voice Over."
+                _generationState.value = VoiceoverGenState.Error(msg)
+                notifyProcessFailed(NOTIF_ID_VOICEOVER, "Voice Over Gagal", msg)
             }
         }
     }
@@ -630,6 +849,12 @@ class StudioViewModel(
 
         viewModelScope.launch {
             _cloneAnalysisState.value = CloneAnalysisState.Analyzing
+            notifyProcessRunning(
+                NOTIF_ID_CLONING,
+                "Menganalisis DNA Vokal",
+                "Memetakan karakter, intonasi & timbre '${sample.fileName}'...",
+                progressPercent = 45
+            )
             val result = voiceAiService.analyzeVoiceSample(
                 audioBytes = sample.bytes,
                 mimeType = sample.mimeType,
@@ -640,10 +865,15 @@ class StudioViewModel(
                 _clonePitchDraft.value = analysis.recommendedPitch.toFloat()
                 _cloneSpeedDraft.value = analysis.recommendedSpeed.toFloat()
                 _cloneAnalysisState.value = CloneAnalysisState.Ready(analysis)
-            }.onFailure { err ->
-                _cloneAnalysisState.value = CloneAnalysisState.Error(
-                    err.localizedMessage ?: "Gagal menganalisis karakter suara."
+                notifyProcessCompleted(
+                    NOTIF_ID_CLONING,
+                    "Blueprint Kloning Siap",
+                    "Karakter vokal '${analysis.suggestedName}' berhasil dianalisis."
                 )
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Gagal menganalisis karakter suara."
+                _cloneAnalysisState.value = CloneAnalysisState.Error(msg)
+                notifyProcessFailed(NOTIF_ID_CLONING, "Analisis Kloning Gagal", msg)
             }
         }
     }
@@ -735,6 +965,13 @@ class StudioViewModel(
         viewModelScope.launch {
             _renderingTakeId.value = take.id
             val isSong = take.emotionPreset.startsWith("Lagu")
+            val procId = if (isSong) NOTIF_ID_SONG else NOTIF_ID_VOICEOVER
+            notifyProcessRunning(
+                procId,
+                if (isSong) "Merender Ulang Lagu" else "Merender Ulang Audio",
+                "Menyiapkan '${take.title}' dari cloud...",
+                progressPercent = 40
+            )
             if (isSong) {
                 val genreName = take.emotionPreset.removePrefix("Lagu • ").trim()
                 val genre = StudioCatalog.songGenrePresets
@@ -749,6 +986,12 @@ class StudioViewModel(
                     vocalCue = genre.musicalDirection
                 )
                 vocalResult.onSuccess { audio ->
+                    notifyProcessRunning(
+                        procId,
+                        "Mixing Ulang Lagu",
+                        "Menggabungkan vokal & aransemen '${take.title}'...",
+                        progressPercent = 82
+                    )
                     val mixResult = audioEngine.saveMixedSongWav(
                         vocalRawBytes = audio.audioBytes,
                         vocalMimeType = audio.mimeType,
@@ -760,6 +1003,11 @@ class StudioViewModel(
                     )
                     _renderingTakeId.value = null
                     mixResult.onSuccess { (file, _) ->
+                        notifyProcessCompleted(
+                            procId,
+                            "Lagu Siap Diputar",
+                            "'${take.title}' berhasil dirender."
+                        )
                         audioEngine.playFile(
                             audioKey = fileName,
                             file = file,
@@ -770,11 +1018,15 @@ class StudioViewModel(
                             scope = viewModelScope
                         )
                     }.onFailure { err ->
-                        _snackbarMessage.value = err.localizedMessage ?: "Gagal me-mix ulang lagu."
+                        val msg = err.localizedMessage ?: "Gagal me-mix ulang lagu."
+                        _snackbarMessage.value = msg
+                        notifyProcessFailed(procId, "Gagal Mixing Lagu", msg)
                     }
                 }.onFailure { err ->
                     _renderingTakeId.value = null
-                    _snackbarMessage.value = err.localizedMessage ?: "Gagal merender ulang lagu."
+                    val msg = err.localizedMessage ?: "Gagal merender ulang lagu."
+                    _snackbarMessage.value = msg
+                    notifyProcessFailed(procId, "Render Lagu Gagal", msg)
                 }
             } else {
                 val emotionInstruction = StudioCatalog.emotionPresets
@@ -793,6 +1045,11 @@ class StudioViewModel(
                         mimeType = audio.mimeType,
                         fileName = fileName
                     )
+                    notifyProcessCompleted(
+                        procId,
+                        "Audio Siap Diputar",
+                        "'${take.title}' berhasil dirender."
+                    )
                     audioEngine.playFile(
                         audioKey = fileName,
                         file = file,
@@ -803,7 +1060,9 @@ class StudioViewModel(
                         scope = viewModelScope
                     )
                 }.onFailure { err ->
-                    _snackbarMessage.value = err.localizedMessage ?: "Gagal merender ulang audio."
+                    val msg = err.localizedMessage ?: "Gagal merender ulang audio."
+                    _snackbarMessage.value = msg
+                    notifyProcessFailed(procId, "Render Audio Gagal", msg)
                 }
             }
         }
@@ -975,7 +1234,7 @@ class StudioViewModel(
     }
 
     private fun shouldUseEffectsForFile(fileName: String): Boolean {
-        if (_voiceEffectSettings.value.isDefault) return false
+        if (_voiceEffectSettings.value.isDefault && !_ambientMixSettings.value.isActive) return false
         val activeKey = playbackState.value.activeAudioKey
         val latestVoKey = (_generationState.value as? VoiceoverGenState.Ready)?.localFileName
         val latestSongKey = (_songGenState.value as? SongGenState.Ready)?.localFileName
@@ -1020,6 +1279,11 @@ class StudioViewModel(
         val newPitch = (candidate.profile.pitch * ratio).coerceIn(0.70, 1.40)
 
         viewModelScope.launch {
+            notifyProcessRunning(
+                NOTIF_ID_CLONING,
+                "Menyimpan Kalibrasi Kloning",
+                "Memperbarui pitch profil '${candidate.profile.name}'..."
+            )
             val result = repository.updateVoiceProfile(
                 profileId = candidate.profile.id,
                 name = candidate.profile.name,
@@ -1035,14 +1299,18 @@ class StudioViewModel(
                 if ((_songSelectedVoice.value as? SelectedVoice.Cloned)?.profile?.id == updatedProfile.id) {
                     _songSelectedVoice.value = SelectedVoice.Cloned(updatedProfile)
                 }
-                _snackbarMessage.value = String.format(
+                val notice = String.format(
                     Locale.US,
                     "Kalibrasi pitch '%s' disimpan (%.2fx).",
                     updatedProfile.name,
                     newPitch
                 )
+                _snackbarMessage.value = notice
+                notifyProcessCompleted(NOTIF_ID_CLONING, "Kalibrasi Disimpan", notice)
             }.onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Gagal menyimpan kalibrasi profil kloning."
+                val msg = err.localizedMessage ?: "Gagal menyimpan kalibrasi profil kloning."
+                _snackbarMessage.value = msg
+                notifyProcessFailed(NOTIF_ID_CLONING, "Kalibrasi Gagal", msg)
             }
         }
     }
@@ -1072,21 +1340,130 @@ class StudioViewModel(
         commitEffects(targetAudioKey = targetAudioKey, autoPlay = playbackState.value.isPlaying)
     }
 
+    fun selectAmbientTrack(track: AmbientTrackPreset, applyTargetKey: String? = null) {
+        val current = _ambientMixSettings.value
+        val nextAmbientVol = if (track.id == "none") {
+            0f
+        } else if (current.trackId == "none" || current.ambientVolume <= 0.02f) {
+            track.defaultMixLevel
+        } else {
+            current.ambientVolume
+        }
+        _ambientMixSettings.value = current.copy(
+            trackId = track.id,
+            ambientVolume = nextAmbientVol.coerceIn(0f, 1f),
+            autoDucking = if (track.id == "none") current.autoDucking else track.recommendedDucking
+        )
+        if (!applyTargetKey.isNullOrBlank()) {
+            commitEffects(targetAudioKey = applyTargetKey, autoPlay = playbackState.value.isPlaying)
+        }
+    }
+
+    fun updateAmbientMixVolumes(
+        voiceVolume: Float = _ambientMixSettings.value.voiceVolume,
+        ambientVolume: Float = _ambientMixSettings.value.ambientVolume,
+        autoDucking: Boolean = _ambientMixSettings.value.autoDucking
+    ) {
+        _ambientMixSettings.value = _ambientMixSettings.value.copy(
+            voiceVolume = voiceVolume.coerceIn(0f, 1.5f),
+            ambientVolume = ambientVolume.coerceIn(0f, 1f),
+            autoDucking = autoDucking
+        )
+    }
+
+    fun previewAmbientTrack(track: AmbientTrackPreset) {
+        if (track.id == "none") {
+            if (playbackState.value.activeAudioKey?.startsWith("ambient_preview_") == true) {
+                audioEngine.stopPlayback()
+            }
+            return
+        }
+        val previewKey = "ambient_preview_${track.id}"
+        if (playbackState.value.activeAudioKey == previewKey && playbackState.value.isPlaying) {
+            audioEngine.pausePlayback()
+            return
+        }
+        ambientPreviewJob?.cancel()
+        ambientPreviewJob = viewModelScope.launch {
+            _previewingAmbientId.value = track.id
+            val previewFile = audioEngine.getAmbientPreviewFile(track.id)
+            val fileRes = if (previewFile.exists() && previewFile.length() > 44L) {
+                Result.success(previewFile)
+            } else {
+                AmbientSoundEngine.generatePreviewWavFile(
+                    trackId = track.id,
+                    outputFile = previewFile,
+                    durationSec = 4.5f
+                )
+            }
+            _previewingAmbientId.value = null
+            fileRes.onSuccess { wavFile ->
+                audioEngine.playFile(
+                    audioKey = previewKey,
+                    file = wavFile,
+                    title = "Preview Latar: ${track.title}",
+                    subtitle = "${track.category.label} • ${track.badgeLabel}",
+                    pitch = 1.0f,
+                    speed = 1.0f,
+                    scope = viewModelScope
+                )
+            }.onFailure { err ->
+                if (err !is CancellationException) {
+                    _snackbarMessage.value = err.localizedMessage ?: "Gagal memutar preview ambience."
+                }
+            }
+        }
+    }
+
+    fun applyAmbientMixToTake(targetAudioKey: String? = null, autoPlay: Boolean = true) {
+        commitEffects(targetAudioKey = targetAudioKey, autoPlay = autoPlay)
+    }
+
+    fun resetAmbientMix(targetAudioKey: String? = null) {
+        _ambientMixSettings.value = AmbientMixSettings()
+        if (!targetAudioKey.isNullOrBlank() || playbackState.value.activeAudioKey != null || _generationState.value is VoiceoverGenState.Ready) {
+            commitEffects(targetAudioKey = targetAudioKey, autoPlay = playbackState.value.isPlaying)
+        }
+    }
+
     fun commitEffects(targetAudioKey: String? = null, autoPlay: Boolean = false) {
         val audioKey = targetAudioKey
-            ?: playbackState.value.activeAudioKey
+            ?: playbackState.value.activeAudioKey?.takeUnless { it.startsWith("ambient_preview_") || it.startsWith("preview_") }
             ?: (_generationState.value as? VoiceoverGenState.Ready)?.localFileName
             ?: (_songGenState.value as? SongGenState.Ready)?.localFileName
             ?: (_duetGenState.value as? DuetGenState.Ready)?.localFileName
             ?: return
 
         val snapshot = _voiceEffectSettings.value
+        val ambientSnapshot = _ambientMixSettings.value
+        val trackTitle = StudioCatalog.ambientTracks.firstOrNull { it.id == ambientSnapshot.trackId }?.title
         effectRenderJob?.cancel()
         effectRenderJob = viewModelScope.launch {
             _isProcessingEffects.value = true
-            val result = audioEngine.applyEffectsToTake(audioKey, snapshot)
+            val isNeutral = snapshot.isDefault && !ambientSnapshot.isActive
+            notifyProcessRunning(
+                NOTIF_ID_FX,
+                if (ambientSnapshot.isActive) "Memproses Mix & Efek Studio" else "Memproses Efek Suara",
+                when {
+                    isNeutral -> "Mengembalikan audio asli..."
+                    ambientSnapshot.trackId != "none" && trackTitle != null ->
+                        "Mencampur vokal + $trackTitle (${(ambientSnapshot.voiceVolume * 100).toInt()}% / ${(ambientSnapshot.ambientVolume * 100).toInt()}%)..."
+                    else -> "Menerapkan filter reverb, pitch, formant & kejernihan..."
+                }
+            )
+            val result = audioEngine.applyEffectsToTake(audioKey, snapshot, ambientSnapshot)
             _isProcessingEffects.value = false
             result.onSuccess { (file, _) ->
+                notifyProcessCompleted(
+                    NOTIF_ID_FX,
+                    if (ambientSnapshot.isActive) "Mix Audio Diterapkan" else "Efek Suara Diterapkan",
+                    when {
+                        isNeutral -> "Audio dikembalikan ke profil standar."
+                        ambientSnapshot.trackId != "none" && trackTitle != null ->
+                            "Latar '$trackTitle' & balancing volume vokal aktif."
+                        else -> "Tuning efek & formant studio aktif."
+                    }
+                )
                 if (playbackState.value.activeAudioKey == audioKey) {
                     audioEngine.reloadActiveAudioFile(
                         audioKey = audioKey,
@@ -1094,10 +1471,31 @@ class StudioViewModel(
                         scope = viewModelScope,
                         forcePlay = autoPlay
                     )
+                } else if (autoPlay) {
+                    val title = (_generationState.value as? VoiceoverGenState.Ready)
+                        ?.takeIf { it.localFileName == audioKey }?.take?.title
+                        ?: "Hasil Mix Studio"
+                    val sub = buildString {
+                        append("Mix Studio")
+                        if (!trackTitle.isNullOrBlank() && ambientSnapshot.trackId != "none") {
+                            append(" • $trackTitle")
+                        }
+                    }
+                    audioEngine.playFile(
+                        audioKey = audioKey,
+                        file = file,
+                        title = title,
+                        subtitle = sub,
+                        pitch = _pitch.value,
+                        speed = _speed.value,
+                        scope = viewModelScope
+                    )
                 }
             }.onFailure { err ->
                 if (err !is CancellationException) {
-                    _snackbarMessage.value = err.localizedMessage ?: "Gagal menerapkan efek suara."
+                    val msg = err.localizedMessage ?: "Gagal menerapkan efek & mix suara."
+                    _snackbarMessage.value = msg
+                    notifyProcessFailed(NOTIF_ID_FX, "Mix Audio Gagal", msg)
                 }
             }
         }
@@ -1117,15 +1515,25 @@ class StudioViewModel(
         val useFx = shouldUseEffectsForFile(fileName)
         viewModelScope.launch {
             _downloadingKey.value = fileName
+            notifyProcessRunning(
+                NOTIF_ID_EXPORT,
+                "Mengunduh Audio",
+                "Menyimpan '$title' ke perangkat...",
+                progressPercent = 50
+            )
             val result = audioEngine.saveAudioToDownloads(fileName, title, useFx = useFx)
             _downloadingKey.value = null
             result.onSuccess { savedPath ->
                 _snackbarMessage.value = "Audio disimpan ke $savedPath"
+                notifyProcessCompleted(NOTIF_ID_EXPORT, "Unduhan Selesai", "'$title' tersimpan di $savedPath.")
             }.onFailure { err ->
                 if (err is UnsupportedOperationException && err.message == "SAF_REQUIRED") {
+                    dismissProcessNotification()
                     onNeedDocumentPicker(audioEngine.buildDownloadFileName(title))
                 } else {
-                    _snackbarMessage.value = err.localizedMessage ?: "Gagal mengunduh audio."
+                    val msg = err.localizedMessage ?: "Gagal mengunduh audio."
+                    _snackbarMessage.value = msg
+                    notifyProcessFailed(NOTIF_ID_EXPORT, "Unduhan Gagal", msg)
                 }
             }
         }
@@ -1148,6 +1556,12 @@ class StudioViewModel(
         viewModelScope.launch {
             _downloadingKey.value = take.id
             val isSong = take.emotionPreset.startsWith("Lagu")
+            notifyProcessRunning(
+                NOTIF_ID_EXPORT,
+                "Menyiapkan Unduhan",
+                "Merender '${take.title}' sebelum menyimpan...",
+                progressPercent = 40
+            )
             val saveReady: Result<Unit> = if (isSong) {
                 val genreName = take.emotionPreset.removePrefix("Lagu • ").trim()
                 val genre = StudioCatalog.songGenrePresets
@@ -1163,6 +1577,12 @@ class StudioViewModel(
                 )
                 vocalResult.fold(
                     onSuccess = { audio ->
+                        notifyProcessRunning(
+                            NOTIF_ID_EXPORT,
+                            "Mixing Lagu untuk Unduhan",
+                            "Menggabungkan vokal & musik '${take.title}'...",
+                            progressPercent = 75
+                        )
                         audioEngine.saveMixedSongWav(
                             vocalRawBytes = audio.audioBytes,
                             vocalMimeType = audio.mimeType,
@@ -1203,16 +1623,22 @@ class StudioViewModel(
                 _downloadingKey.value = null
                 saveResult.onSuccess { savedPath ->
                     _snackbarMessage.value = "Audio disimpan ke $savedPath"
+                    notifyProcessCompleted(NOTIF_ID_EXPORT, "Unduhan Selesai", "'${take.title}' disimpan ke $savedPath.")
                 }.onFailure { err ->
                     if (err is UnsupportedOperationException && err.message == "SAF_REQUIRED") {
+                        dismissProcessNotification()
                         onNeedDocumentPicker(fileName, audioEngine.buildDownloadFileName(take.title))
                     } else {
-                        _snackbarMessage.value = err.localizedMessage ?: "Gagal mengunduh audio."
+                        val msg = err.localizedMessage ?: "Gagal mengunduh audio."
+                        _snackbarMessage.value = msg
+                        notifyProcessFailed(NOTIF_ID_EXPORT, "Unduhan Gagal", msg)
                     }
                 }
             }.onFailure { err ->
                 _downloadingKey.value = null
-                _snackbarMessage.value = err.localizedMessage ?: "Gagal menyiapkan audio untuk diunduh."
+                val msg = err.localizedMessage ?: "Gagal menyiapkan audio untuk diunduh."
+                _snackbarMessage.value = msg
+                notifyProcessFailed(NOTIF_ID_EXPORT, "Unduhan Gagal", msg)
             }
         }
     }
@@ -1225,12 +1651,20 @@ class StudioViewModel(
         val useFx = shouldUseEffectsForFile(fileName)
         viewModelScope.launch {
             _isTrimOrExportBusy.value = true
+            notifyProcessRunning(
+                NOTIF_ID_EXPORT,
+                "Menyimpan File ${format.name}",
+                "Menulis audio ke lokasi pilihan..."
+            )
             val result = audioEngine.copyAudioToUri(fileName, targetUri, useFx = useFx, format = format)
             _isTrimOrExportBusy.value = false
             result.onSuccess {
                 _snackbarMessage.value = "Audio ${format.name} berhasil disimpan ke perangkat!"
+                notifyProcessCompleted(NOTIF_ID_EXPORT, "Ekspor ${format.name} Selesai", "File audio berhasil disimpan.")
             }.onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Gagal menyimpan file audio."
+                val msg = err.localizedMessage ?: "Gagal menyimpan file audio."
+                _snackbarMessage.value = msg
+                notifyProcessFailed(NOTIF_ID_EXPORT, "Gagal Menyimpan File", msg)
             }
         }
     }
@@ -1352,6 +1786,11 @@ class StudioViewModel(
         }
         viewModelScope.launch {
             _isComposingSongLyrics.value = true
+            notifyProcessRunning(
+                NOTIF_ID_AI_TEXT,
+                "Menulis Lirik & Aransemen",
+                "Menyusun struktur lagu genre ${_songSelectedGenre.value.label}..."
+            )
             val result = voiceAiService.composeSongPlan(
                 topicOrDraft = draft,
                 genre = _songSelectedGenre.value,
@@ -1367,9 +1806,13 @@ class StudioViewModel(
                 _songChords.value = plan.chordProgression
                 _songMusicalKey.value = plan.musicalKey
                 _songVocalCue.value = plan.vocalDeliveryCue
-                _snackbarMessage.value = "Lirik & aransemen '${plan.title}' (${plan.bpm} BPM) siap!"
+                val msg = "Lirik & aransemen '${plan.title}' (${plan.bpm} BPM) siap!"
+                _snackbarMessage.value = msg
+                notifyProcessCompleted(NOTIF_ID_AI_TEXT, "Lirik Lagu Siap", msg)
             }.onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Gagal membuat lirik lagu."
+                val msg = err.localizedMessage ?: "Gagal membuat lirik lagu."
+                _snackbarMessage.value = msg
+                notifyProcessFailed(NOTIF_ID_AI_TEXT, "Gagal Membuat Lirik", msg)
             }
         }
     }
@@ -1406,6 +1849,12 @@ class StudioViewModel(
         }
 
         viewModelScope.launch {
+            notifyProcessRunning(
+                NOTIF_ID_SONG,
+                "Memulai Produksi Lagu AI",
+                "Menyiapkan karakter vokal genre ${genre.label}...",
+                progressPercent = 20
+            )
             // 1. Resolve Voice DNA (either Template/Clone profile or Upload/Record sample)
             var voiceName: String
             var baseVoiceId: String
@@ -1427,12 +1876,19 @@ class StudioViewModel(
                 val existingAnalysis = (_songVoiceAnalysisState.value as? CloneAnalysisState.Ready)?.analysis
                 val analysis = existingAnalysis ?: run {
                     _songGenState.value = SongGenState.AnalyzingVoice
+                    notifyProcessRunning(
+                        NOTIF_ID_SONG,
+                        "Menganalisis Sampel Vokal",
+                        "Memetakan DNA suara dari '${sample.fileName}'...",
+                        progressPercent = 25
+                    )
                     analyzeSongSampleInternal(sample)
                 }
                 if (analysis == null) {
                     val errMsg = (_songVoiceAnalysisState.value as? CloneAnalysisState.Error)?.message
                         ?: "Gagal menganalisis sampel suara."
                     _songGenState.value = SongGenState.Error(errMsg)
+                    notifyProcessFailed(NOTIF_ID_SONG, "Produksi Lagu Gagal", errMsg)
                     return@launch
                 }
                 voiceName = if (mode == SongVoiceSourceMode.RECORD) {
@@ -1458,6 +1914,12 @@ class StudioViewModel(
 
             if (linesCount < 3 || finalTitle.isEmpty()) {
                 _songGenState.value = SongGenState.ComposingLyrics
+                notifyProcessRunning(
+                    NOTIF_ID_SONG,
+                    "Menyusun Lirik & Melodi",
+                    "Merancang progresi chord & bait lagu...",
+                    progressPercent = 40
+                )
                 val planResult = voiceAiService.composeSongPlan(
                     topicOrDraft = rawLyricsOrTopic,
                     genre = genre,
@@ -1478,9 +1940,9 @@ class StudioViewModel(
                     _songVocalCue.value = plan.vocalDeliveryCue
                 }.onFailure { err ->
                     if (linesCount < 2) {
-                        _songGenState.value = SongGenState.Error(
-                            err.localizedMessage ?: "Gagal menyusun lirik lagu."
-                        )
+                        val msg = err.localizedMessage ?: "Gagal menyusun lirik lagu."
+                        _songGenState.value = SongGenState.Error(msg)
+                        notifyProcessFailed(NOTIF_ID_SONG, "Gagal Menyusun Lirik", msg)
                         return@launch
                     }
                     if (finalTitle.isEmpty()) finalTitle = "Lagu ${genre.label}"
@@ -1489,6 +1951,12 @@ class StudioViewModel(
 
             // 3. Synthesize singing vocal audio via Gemini TTS
             _songGenState.value = SongGenState.SynthesizingVocal
+            notifyProcessRunning(
+                NOTIF_ID_SONG,
+                "Menyintesis Vokal Lagu",
+                "Merekam nyanyian '$finalTitle' dengan suara $voiceName...",
+                progressPercent = 65
+            )
             val vocalResult = voiceAiService.generateSingingVocalAudio(
                 lyrics = finalLyrics,
                 baseVoiceId = baseVoiceId,
@@ -1502,6 +1970,12 @@ class StudioViewModel(
                 onSuccess = { generatedVocal ->
                     // 4. Synthesize backing track & mix into master WAV
                     _songGenState.value = SongGenState.MixingTrack
+                    notifyProcessRunning(
+                        NOTIF_ID_SONG,
+                        "Mixing Instrumen & Vokal",
+                        "Meracik beat ${genre.label} ($finalBpm BPM) + mastering WAV...",
+                        progressPercent = 88
+                    )
                     val fileName = "song_${System.currentTimeMillis()}.wav"
                     val mixResult = audioEngine.saveMixedSongWav(
                         vocalRawBytes = generatedVocal.audioBytes,
@@ -1549,6 +2023,12 @@ class StudioViewModel(
                                 chords = finalChords
                             )
 
+                            notifyProcessCompleted(
+                                NOTIF_ID_SONG,
+                                "Lagu AI Selesai!",
+                                "'$finalTitle' (${genre.label} • $finalBpm BPM) siap diputar."
+                            )
+
                             audioEngine.playFile(
                                 audioKey = fileName,
                                 file = songFile,
@@ -1570,16 +2050,16 @@ class StudioViewModel(
                             )
                         },
                         onFailure = { err ->
-                            _songGenState.value = SongGenState.Error(
-                                err.localizedMessage ?: "Gagal memproses mixing musik & vokal."
-                            )
+                            val msg = err.localizedMessage ?: "Gagal memproses mixing musik & vokal."
+                            _songGenState.value = SongGenState.Error(msg)
+                            notifyProcessFailed(NOTIF_ID_SONG, "Mixing Lagu Gagal", msg)
                         }
                     )
                 },
                 onFailure = { err ->
-                    _songGenState.value = SongGenState.Error(
-                        err.localizedMessage ?: "Gagal menyintesis vokal lagu."
-                    )
+                    val msg = err.localizedMessage ?: "Gagal menyintesis vokal lagu."
+                    _songGenState.value = SongGenState.Error(msg)
+                    notifyProcessFailed(NOTIF_ID_SONG, "Sintesis Vokal Gagal", msg)
                 }
             )
         }
@@ -1592,6 +2072,12 @@ class StudioViewModel(
         if (_isEnhancingSample.value) return
         viewModelScope.launch {
             _isEnhancingSample.value = true
+            notifyProcessRunning(
+                NOTIF_ID_CLONING,
+                "Menjernihkan Sampel Suara",
+                "Mengurangi noise & meningkatkan kejernihan vokal...",
+                progressPercent = 50
+            )
             val result = AudioEnhancerAndTrimProcessor.enhanceSampleToWav(context, current.bytes, current.mimeType)
             _isEnhancingSample.value = false
             result.onSuccess { stats ->
@@ -1601,11 +2087,15 @@ class StudioViewModel(
                     mimeType = "audio/wav",
                     fileName = cleanName
                 )
-                _enhancedSampleNotice.value = "Noise berkurang ~${stats.estimatedNoiseReductionDb} dB • Vokal lebih jernih"
+                val notice = "Noise berkurang ~${stats.estimatedNoiseReductionDb} dB • Vokal lebih jernih"
+                _enhancedSampleNotice.value = notice
                 _cloneAnalysisState.value = CloneAnalysisState.Idle
                 _snackbarMessage.value = "Sampel suara dijernihkan! Siap dianalisis."
+                notifyProcessCompleted(NOTIF_ID_CLONING, "Sampel Dijernihkan", notice)
             }.onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Gagal membersihkan noise sampel."
+                val msg = err.localizedMessage ?: "Gagal membersihkan noise sampel."
+                _snackbarMessage.value = msg
+                notifyProcessFailed(NOTIF_ID_CLONING, "Gagal Menjernihkan Sampel", msg)
             }
         }
     }
@@ -1615,6 +2105,12 @@ class StudioViewModel(
         if (_isEnhancingSample.value) return
         viewModelScope.launch {
             _isEnhancingSample.value = true
+            notifyProcessRunning(
+                NOTIF_ID_CLONING,
+                "Menjernihkan Vokal Lagu",
+                "Membersihkan noise sampel '${current.fileName}'...",
+                progressPercent = 45
+            )
             val result = AudioEnhancerAndTrimProcessor.enhanceSampleToWav(context, current.bytes, current.mimeType)
             _isEnhancingSample.value = false
             result.onSuccess { stats ->
@@ -1625,11 +2121,25 @@ class StudioViewModel(
                     fileName = cleanName
                 )
                 _songCustomSample.value = cleaned
-                _songSampleEnhancedNotice.value = "Noise berkurang ~${stats.estimatedNoiseReductionDb} dB • Siap nyanyi"
+                val notice = "Noise berkurang ~${stats.estimatedNoiseReductionDb} dB • Siap nyanyi"
+                _songSampleEnhancedNotice.value = notice
                 _snackbarMessage.value = "Sampel vokal lagu dijernihkan! Memperbarui analisis..."
-                analyzeSongSampleInternal(cleaned)
+                notifyProcessRunning(
+                    NOTIF_ID_CLONING,
+                    "Menganalisis Sampel Jernih",
+                    "Memperbarui profil DNA vokal lagu...",
+                    progressPercent = 80
+                )
+                val analysis = analyzeSongSampleInternal(cleaned)
+                if (analysis != null) {
+                    notifyProcessCompleted(NOTIF_ID_CLONING, "Sampel Vokal Siap", notice)
+                } else {
+                    notifyProcessFailed(NOTIF_ID_CLONING, "Analisis Sampel Gagal", "Gagal menganalisis karakter vokal.")
+                }
             }.onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Gagal membersihkan noise sampel."
+                val msg = err.localizedMessage ?: "Gagal membersihkan noise sampel."
+                _snackbarMessage.value = msg
+                notifyProcessFailed(NOTIF_ID_CLONING, "Gagal Menjernihkan Sampel", msg)
             }
         }
     }
@@ -1651,6 +2161,11 @@ class StudioViewModel(
         val emotionLabel = _selectedEmotion.value.label
         viewModelScope.launch {
             _isDubbingTranslating.value = true
+            notifyProcessRunning(
+                NOTIF_ID_AI_TEXT,
+                "Menerjemahkan Dubbing",
+                "Mengadaptasi naskah ke bahasa ${targetLang.label}..."
+            )
             val result = voiceAiService.translateScriptForDubbing(
                 sourceText = draft,
                 targetLanguage = targetLang,
@@ -1661,9 +2176,13 @@ class StudioViewModel(
             _isDubbingTranslating.value = false
             result.onSuccess { translated ->
                 _scriptText.value = translated.take(3000)
-                _snackbarMessage.value = "Naskah diadaptasi ke bahasa ${targetLang.label} untuk dubbing!"
+                val msg = "Naskah diadaptasi ke bahasa ${targetLang.label} untuk dubbing!"
+                _snackbarMessage.value = msg
+                notifyProcessCompleted(NOTIF_ID_AI_TEXT, "Terjemahan Dubbing Selesai", msg)
             }.onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Gagal menerjemahkan naskah dubbing."
+                val msg = err.localizedMessage ?: "Gagal menerjemahkan naskah dubbing."
+                _snackbarMessage.value = msg
+                notifyProcessFailed(NOTIF_ID_AI_TEXT, "Terjemahan Dubbing Gagal", msg)
             }
         }
     }
@@ -1674,6 +2193,12 @@ class StudioViewModel(
         val emotionLabel = _selectedEmotion.value.label
         viewModelScope.launch {
             _isDubbingTranslating.value = true
+            notifyProcessRunning(
+                NOTIF_ID_AI_TEXT,
+                "Memproses Audio Dubbing",
+                "Mentranskrip & menerjemahkan ke bahasa ${targetLang.label}...",
+                progressPercent = 40
+            )
             val sampleRes = audioEngine.readAudioFromUri(uri)
             sampleRes.fold(
                 onSuccess = { sample ->
@@ -1700,13 +2225,22 @@ class StudioViewModel(
                             )
                         )
                         _snackbarMessage.value = "Audio ditranskrip & didubbing ke ${targetLang.label}! Tekan Generate Voice Over."
+                        notifyProcessCompleted(
+                            NOTIF_ID_AI_TEXT,
+                            "Dubbing Audio Siap",
+                            "Naskah & karakter suara diadaptasi ke ${targetLang.label}."
+                        )
                     }.onFailure { err ->
-                        _snackbarMessage.value = err.localizedMessage ?: "Gagal memproses dubbing audio."
+                        val msg = err.localizedMessage ?: "Gagal memproses dubbing audio."
+                        _snackbarMessage.value = msg
+                        notifyProcessFailed(NOTIF_ID_AI_TEXT, "Dubbing Audio Gagal", msg)
                     }
                 },
                 onFailure = { err ->
                     _isDubbingTranslating.value = false
-                    _snackbarMessage.value = err.localizedMessage ?: "Gagal membaca file audio untuk dubbing."
+                    val msg = err.localizedMessage ?: "Gagal membaca file audio untuk dubbing."
+                    _snackbarMessage.value = msg
+                    notifyProcessFailed(NOTIF_ID_AI_TEXT, "Gagal Membaca Audio", msg)
                 }
             )
         }
@@ -1791,6 +2325,11 @@ class StudioViewModel(
         }
         viewModelScope.launch {
             _isComposingDuet.value = true
+            notifyProcessRunning(
+                NOTIF_ID_AI_TEXT,
+                "Menyusun Naskah Duet",
+                "Membuat dialog ${_duetSpeakerA.value.displayName} & ${_duetSpeakerB.value.displayName}..."
+            )
             val result = voiceAiService.composeDuetPlan(
                 topic = topic,
                 mode = _duetMode.value,
@@ -1804,9 +2343,13 @@ class StudioViewModel(
                 _duetTurns.value = plan.turns
                 _duetSongBpm.value = plan.bpm
                 _duetSongChords.value = plan.chordProgression
-                _snackbarMessage.value = "Naskah duet '${plan.title}' (${plan.turns.size} bagian) siap!"
+                val msg = "Naskah duet '${plan.title}' (${plan.turns.size} bagian) siap!"
+                _snackbarMessage.value = msg
+                notifyProcessCompleted(NOTIF_ID_AI_TEXT, "Naskah Duet Siap", msg)
             }.onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Gagal membuat naskah duet."
+                val msg = err.localizedMessage ?: "Gagal membuat naskah duet."
+                _snackbarMessage.value = msg
+                notifyProcessFailed(NOTIF_ID_AI_TEXT, "Gagal Menyusun Duet", msg)
             }
         }
     }
@@ -1833,10 +2376,18 @@ class StudioViewModel(
             val audioSegments = mutableListOf<Pair<ByteArray, String>>()
             validTurns.forEachIndexed { idx, turn ->
                 val voice = if (turn.speaker == SpeakerSlot.A) speakerA else speakerB
+                val statusLabel = "Merekam suara ${voice.displayName} (${idx + 1}/${validTurns.size})..."
                 _duetGenState.value = DuetGenState.Generating(
                     currentTurn = idx + 1,
                     totalTurns = validTurns.size,
-                    statusLabel = "Merekam suara ${voice.displayName} (${idx + 1}/${validTurns.size})..."
+                    statusLabel = statusLabel
+                )
+                val progress = (((idx + 1) * 80) / validTurns.size.coerceAtLeast(1)).coerceIn(10, 80)
+                notifyProcessRunning(
+                    NOTIF_ID_DUET,
+                    if (mode == DuetMode.SONG_DUET) "Membuat Lagu Duet" else "Membuat Dialog Duet",
+                    statusLabel,
+                    progressPercent = progress
                 )
                 val segResult = if (mode == DuetMode.SONG_DUET) {
                     voiceAiService.generateSingingVocalAudio(
@@ -1860,22 +2411,29 @@ class StudioViewModel(
                         audioSegments.add(audio.audioBytes to audio.mimeType)
                     },
                     onFailure = { err ->
-                        _duetGenState.value = DuetGenState.Error(
-                            err.localizedMessage ?: "Gagal merender suara ${voice.displayName} pada baris ${idx + 1}."
-                        )
+                        val msg = err.localizedMessage ?: "Gagal merender suara ${voice.displayName} pada baris ${idx + 1}."
+                        _duetGenState.value = DuetGenState.Error(msg)
+                        notifyProcessFailed(NOTIF_ID_DUET, "Render Duet Gagal", msg)
                         return@launch
                     }
                 )
             }
 
+            val mergeLabel = if (mode == DuetMode.SONG_DUET) {
+                "Menggabungkan vokal duet + beat musik..."
+            } else {
+                "Menggabungkan percakapan duet..."
+            }
             _duetGenState.value = DuetGenState.Generating(
                 currentTurn = validTurns.size,
                 totalTurns = validTurns.size,
-                statusLabel = if (mode == DuetMode.SONG_DUET) {
-                    "Menggabungkan vokal duet + beat musik..."
-                } else {
-                    "Menggabungkan percakapan duet..."
-                }
+                statusLabel = mergeLabel
+            )
+            notifyProcessRunning(
+                NOTIF_ID_DUET,
+                "Finalisasi Duet",
+                mergeLabel,
+                progressPercent = 90
             )
 
             val fileName = "duet_${System.currentTimeMillis()}.wav"
@@ -1918,6 +2476,12 @@ class StudioViewModel(
                     val savedTake = cloudRes.getOrNull()?.let { take.copy(id = it) } ?: take
                     _duetGenState.value = DuetGenState.Ready(savedTake, fileName, validTurns.size)
 
+                    notifyProcessCompleted(
+                        NOTIF_ID_DUET,
+                        "Audio Duet Selesai",
+                        "'$rawTitle' (${validTurns.size} giliran) siap diputar."
+                    )
+
                     audioEngine.playFile(
                         audioKey = fileName,
                         file = file,
@@ -1929,9 +2493,9 @@ class StudioViewModel(
                     )
                 },
                 onFailure = { err ->
-                    _duetGenState.value = DuetGenState.Error(
-                        err.localizedMessage ?: "Gagal menggabungkan audio duet."
-                    )
+                    val msg = err.localizedMessage ?: "Gagal menggabungkan audio duet."
+                    _duetGenState.value = DuetGenState.Error(msg)
+                    notifyProcessFailed(NOTIF_ID_DUET, "Duet Gagal", msg)
                 }
             )
         }
@@ -1971,6 +2535,12 @@ class StudioViewModel(
         val useFx = shouldUseEffectsForFile(target.fileName)
         viewModelScope.launch {
             _isTrimOrExportBusy.value = true
+            notifyProcessRunning(
+                NOTIF_ID_EXPORT,
+                "Memotong Audio",
+                "Memangkas '${target.title}' sesuai rentang pilihan...",
+                progressPercent = 50
+            )
             val res = audioEngine.trimTakeWavFile(
                 sourceFileName = target.fileName,
                 outputFileName = target.fileName,
@@ -1981,6 +2551,7 @@ class StudioViewModel(
             _isTrimOrExportBusy.value = false
             res.onSuccess { (trimmedFile, newDurationMs) ->
                 _voiceEffectSettings.value = VoiceEffectSettings()
+                _ambientMixSettings.value = AmbientMixSettings()
                 val newWaveform = audioEngine.extractWaveformFromFile(trimmedFile, 44)
                 _trimExportTarget.value = target.copy(
                     durationMs = newDurationMs,
@@ -1994,9 +2565,13 @@ class StudioViewModel(
                         forcePlay = true
                     )
                 }
-                _snackbarMessage.value = "Audio dipotong menjadi ${((newDurationMs / 1000.0)).let { String.format(java.util.Locale.US, "%.1f dtk", it) }}!"
+                val durStr = String.format(Locale.US, "%.1f dtk", newDurationMs / 1000.0)
+                _snackbarMessage.value = "Audio dipotong menjadi $durStr!"
+                notifyProcessCompleted(NOTIF_ID_EXPORT, "Pemotongan Selesai", "'${target.title}' dipotong menjadi $durStr.")
             }.onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Gagal memotong audio."
+                val msg = err.localizedMessage ?: "Gagal memotong audio."
+                _snackbarMessage.value = msg
+                notifyProcessFailed(NOTIF_ID_EXPORT, "Pemotongan Gagal", msg)
             }
         }
     }
@@ -2011,6 +2586,12 @@ class StudioViewModel(
         val useFx = shouldUseEffectsForFile(fileName)
         viewModelScope.launch {
             _isTrimOrExportBusy.value = true
+            notifyProcessRunning(
+                NOTIF_ID_EXPORT,
+                "Mengekspor ${format.name}",
+                "Mengonversi & menyimpan '$title' (${format.name})...",
+                progressPercent = 55
+            )
             val result = audioEngine.saveAudioToDownloads(
                 fileName = fileName,
                 displayTitle = title,
@@ -2020,11 +2601,15 @@ class StudioViewModel(
             _isTrimOrExportBusy.value = false
             result.onSuccess { savedPath ->
                 _snackbarMessage.value = "Disimpan (${format.name}) ke $savedPath"
+                notifyProcessCompleted(NOTIF_ID_EXPORT, "Ekspor ${format.name} Selesai", "'$title' disimpan ke $savedPath.")
             }.onFailure { err ->
                 if (err is UnsupportedOperationException && err.message == "SAF_REQUIRED") {
+                    dismissProcessNotification()
                     onNeedDocumentPicker(audioEngine.buildDownloadFileName(title, format))
                 } else {
-                    _snackbarMessage.value = err.localizedMessage ?: "Gagal mengekspor audio ${format.name}."
+                    val msg = err.localizedMessage ?: "Gagal mengekspor audio ${format.name}."
+                    _snackbarMessage.value = msg
+                    notifyProcessFailed(NOTIF_ID_EXPORT, "Ekspor ${format.name} Gagal", msg)
                 }
             }
         }
@@ -2040,13 +2625,22 @@ class StudioViewModel(
         val useFx = shouldUseEffectsForFile(fileName)
         viewModelScope.launch {
             _isTrimOrExportBusy.value = true
+            notifyProcessRunning(
+                NOTIF_ID_EXPORT,
+                "Menyiapkan File ${format.name}",
+                "Mempersiapkan '$title' untuk dibagikan...",
+                progressPercent = 60
+            )
             val fileRes = audioEngine.prepareExportFile(fileName, format, useFx)
             _isTrimOrExportBusy.value = false
             fileRes.onSuccess { file ->
+                notifyProcessCompleted(NOTIF_ID_EXPORT, "Siap Dibagikan", "'$title' (${format.name}) siap dikirim.")
                 val intent = audioEngine.buildShareAudioIntent(file, title, format.mimeType)
                 if (intent != null) onShareIntentReady(intent)
             }.onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Gagal menyiapkan file ${format.name} untuk dibagikan."
+                val msg = err.localizedMessage ?: "Gagal menyiapkan file ${format.name} untuk dibagikan."
+                _snackbarMessage.value = msg
+                notifyProcessFailed(NOTIF_ID_EXPORT, "Gagal Menyiapkan Share", msg)
             }
         }
     }
@@ -2064,6 +2658,12 @@ class StudioViewModel(
         chordGenJob?.cancel()
         chordGenJob = viewModelScope.launch {
             _chordGenState.value = ChordGenState.Generating
+            notifyProcessRunning(
+                NOTIF_ID_CHORDS,
+                "Menganalisis Chord Lagu",
+                "Mendeteksi progresi kunci & harmoni '$songTitle'...",
+                progressPercent = 45
+            )
             val audioBytes = withContext(Dispatchers.IO) {
                 if (!localFileName.isNullOrBlank()) {
                     val file = audioEngine.getTakeFile(localFileName)
@@ -2086,11 +2686,16 @@ class StudioViewModel(
             )
             res.onSuccess { sheet ->
                 _chordGenState.value = ChordGenState.Ready(sheet)
+                notifyProcessCompleted(
+                    NOTIF_ID_CHORDS,
+                    "Chord Lagu Siap",
+                    "Nada ${sheet.musicalKey} • ${sheet.progression.joinToString(" - ")}"
+                )
             }.onFailure { err ->
                 if (err !is CancellationException) {
-                    _chordGenState.value = ChordGenState.Error(
-                        err.localizedMessage ?: "Gagal mengekstrak chord dari lagu."
-                    )
+                    val msg = err.localizedMessage ?: "Gagal mengekstrak chord dari lagu."
+                    _chordGenState.value = ChordGenState.Error(msg)
+                    notifyProcessFailed(NOTIF_ID_CHORDS, "Analisis Chord Gagal", msg)
                 }
             }
         }

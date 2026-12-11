@@ -1,13 +1,21 @@
 package com.example
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -16,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.GraphicEq
@@ -44,15 +53,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -71,7 +85,10 @@ import com.example.data.repository.StudioRepository
 import com.example.firebase.authStateFlow
 import com.example.firebase.configureAppCheck
 import com.example.firebase.signOutUser
+import com.example.notifications.AndroidProcessNotifier
+import com.example.ui.components.ActionConfirmationDialog
 import com.example.ui.components.ExportAndTrimBottomSheet
+import com.example.ui.components.ProcessNotificationBanner
 import com.example.ui.components.ThemePickerBottomSheet
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.DuetStudioScreen
@@ -178,7 +195,7 @@ fun AppContent(
     selectedTheme: StudioThemeOption,
     onSelectTheme: (StudioThemeOption) -> Unit
 ) {
-    val auth = Firebase.auth
+    val auth = remember { Firebase.auth }
     val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(
         initialValue = auth.currentUser
     )
@@ -222,7 +239,8 @@ private fun VoxStudioShell(
                     repository = StudioRepository(db),
                     voiceAiService = VoiceAiService(),
                     audioEngine = AudioEngine(app.applicationContext),
-                    currentUserId = currentUserId
+                    currentUserId = currentUserId,
+                    processNotifier = AndroidProcessNotifier(app.applicationContext)
                 )
             }
         }
@@ -235,6 +253,29 @@ private fun VoxStudioShell(
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
     val trimExportTarget by viewModel.trimExportTarget.collectAsStateWithLifecycle()
     val isTrimOrExportBusy by viewModel.isTrimOrExportBusy.collectAsStateWithLifecycle()
+    val processNotification by viewModel.processNotification.collectAsStateWithLifecycle()
+    val pendingConfirmation by viewModel.pendingConfirmation.collectAsStateWithLifecycle()
+
+    var hasPromptedNotifPermission by remember { mutableStateOf(false) }
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // Proceed smoothly whether granted or denied; in-app process banner always works.
+    }
+
+    val confirmAndProceed: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasPromptedNotifPermission) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                hasPromptedNotifPermission = true
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        viewModel.confirmPendingAction()
+    }
 
     var pendingExportSourceFile by remember { mutableStateOf<String?>(null) }
     var pendingExportFormat by remember { mutableStateOf(ExportAudioFormat.WAV) }
@@ -265,9 +306,21 @@ private fun VoxStudioShell(
         }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useNavigationRail = maxWidth >= 600.dp
+    val density = LocalDensity.current
+    var containerWidthPx by remember { mutableIntStateOf(0) }
+    val useNavigationRail = remember(containerWidthPx, density) {
+        containerWidthPx > 0 && with(density) { containerWidthPx.toDp() >= 600.dp }
+    }
 
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { size ->
+                if (containerWidthPx != size.width) {
+                    containerWidthPx = size.width
+                }
+            }
+    ) {
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
@@ -341,50 +394,77 @@ private fun VoxStudioShell(
                     Spacer(modifier = Modifier.width(4.dp))
                 }
 
-                NavHost(
-                    navController = navController,
-                    startDestination = ROUTE_STUDIO,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    composable(ROUTE_STUDIO) {
-                        StudioHomeScreen(
-                            viewModel = viewModel,
-                            onNavigateToVoiceLab = { navigateToRoute(ROUTE_VOICE_LAB) },
-                            onOpenThemePicker = { showThemePicker = true }
-                        )
+                Box(modifier = Modifier.weight(1f)) {
+                    NavHost(
+                        navController = navController,
+                        startDestination = ROUTE_STUDIO,
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        composable(ROUTE_STUDIO) {
+                            StudioHomeScreen(
+                                viewModel = viewModel,
+                                onNavigateToVoiceLab = { navigateToRoute(ROUTE_VOICE_LAB) },
+                                onOpenThemePicker = { showThemePicker = true }
+                            )
+                        }
+                        composable(ROUTE_SONG_STUDIO) {
+                            SongStudioScreen(
+                                viewModel = viewModel,
+                                onOpenThemePicker = { showThemePicker = true }
+                            )
+                        }
+                        composable(ROUTE_DUET_STUDIO) {
+                            DuetStudioScreen(
+                                viewModel = viewModel,
+                                onOpenThemePicker = { showThemePicker = true }
+                            )
+                        }
+                        composable(ROUTE_VOICE_LAB) {
+                            VoiceLabScreen(
+                                viewModel = viewModel,
+                                onUseClonedVoiceInStudio = { navigateToRoute(ROUTE_STUDIO) }
+                            )
+                        }
+                        composable(ROUTE_LIBRARY) {
+                            LibraryScreen(
+                                viewModel = viewModel,
+                                userEmail = userEmail,
+                                selectedTheme = selectedTheme,
+                                onSelectTheme = onSelectTheme,
+                                onSignOutClick = {
+                                    viewModel.requestConfirmation(
+                                        title = "Keluar dari Akun?",
+                                        question = "Apakah kamu yakin ingin keluar dari sesi VoxStudio ($userEmail)?",
+                                        detailChip = userEmail.ifBlank { null },
+                                        confirmLabel = "Ya, Keluar",
+                                        isDestructive = true
+                                    ) {
+                                        viewModel.audioEngine.stopPlayback()
+                                        signOutUser(credentialManager, scope)
+                                    }
+                                },
+                                onOpenInVoStudio = { navigateToRoute(ROUTE_STUDIO) },
+                                onOpenInSongStudio = { navigateToRoute(ROUTE_SONG_STUDIO) },
+                                onOpenInDuetStudio = { navigateToRoute(ROUTE_DUET_STUDIO) }
+                            )
+                        }
                     }
-                    composable(ROUTE_SONG_STUDIO) {
-                        SongStudioScreen(
-                            viewModel = viewModel,
-                            onOpenThemePicker = { showThemePicker = true }
-                        )
-                    }
-                    composable(ROUTE_DUET_STUDIO) {
-                        DuetStudioScreen(
-                            viewModel = viewModel,
-                            onOpenThemePicker = { showThemePicker = true }
-                        )
-                    }
-                    composable(ROUTE_VOICE_LAB) {
-                        VoiceLabScreen(
-                            viewModel = viewModel,
-                            onUseClonedVoiceInStudio = { navigateToRoute(ROUTE_STUDIO) }
-                        )
-                    }
-                    composable(ROUTE_LIBRARY) {
-                        LibraryScreen(
-                            viewModel = viewModel,
-                            userEmail = userEmail,
-                            selectedTheme = selectedTheme,
-                            onSelectTheme = onSelectTheme,
-                            onSignOutClick = {
-                                viewModel.audioEngine.stopPlayback()
-                                signOutUser(credentialManager, scope)
-                            },
-                            onOpenInVoStudio = { navigateToRoute(ROUTE_STUDIO) },
-                            onOpenInSongStudio = { navigateToRoute(ROUTE_SONG_STUDIO) },
-                            onOpenInDuetStudio = { navigateToRoute(ROUTE_DUET_STUDIO) }
-                        )
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = processNotification != null,
+                        enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
+                        exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                            .widthIn(max = 560.dp)
+                    ) {
+                        processNotification?.let { notif ->
+                            ProcessNotificationBanner(
+                                state = notif,
+                                onDismiss = { viewModel.dismissProcessNotification() }
+                            )
+                        }
                     }
                 }
             }
@@ -403,31 +483,60 @@ private fun VoxStudioShell(
                 target = target,
                 isBusy = isTrimOrExportBusy,
                 onApplyTrim = { startMs, endMs ->
-                    viewModel.applyTrimToAudio(startMs, endMs)
+                    viewModel.requestConfirmation(
+                        title = "Terapkan Pemotongan Audio?",
+                        question = "Potong '${target.title}' sesuai rentang yang dipilih? Audio lokal akan diperbarui dengan durasi baru.",
+                        detailChip = "Rentang potong siap diterapkan",
+                        confirmLabel = "Ya, Potong"
+                    ) {
+                        viewModel.applyTrimToAudio(startMs, endMs)
+                    }
                 },
                 onExportDownload = { format ->
-                    viewModel.exportAudioWithFormat(
-                        fileName = target.fileName,
-                        title = target.title,
-                        format = format
-                    ) { suggestedName ->
-                        pendingExportSourceFile = target.fileName
-                        pendingExportFormat = format
-                        safExportLauncher.launch(suggestedName)
+                    viewModel.requestConfirmation(
+                        title = "Unduh Audio ${format.name}?",
+                        question = "Simpan '${target.title}' dalam format ${format.label} ke penyimpanan perangkat?",
+                        detailChip = format.label,
+                        confirmLabel = "Ya, Unduh"
+                    ) {
+                        viewModel.exportAudioWithFormat(
+                            fileName = target.fileName,
+                            title = target.title,
+                            format = format
+                        ) { suggestedName ->
+                            pendingExportSourceFile = target.fileName
+                            pendingExportFormat = format
+                            safExportLauncher.launch(suggestedName)
+                        }
                     }
                 },
                 onExportShare = { format ->
-                    viewModel.shareAudioWithFormat(
-                        fileName = target.fileName,
-                        title = target.title,
-                        format = format
-                    ) { shareIntent ->
-                        context.startActivity(
-                            Intent.createChooser(shareIntent, "Bagikan ${target.title} (${format.name})")
-                        )
+                    viewModel.requestConfirmation(
+                        title = "Bagikan Audio ${format.name}?",
+                        question = "Siapkan '${target.title}' (${format.name}) untuk dibagikan ke aplikasi lain?",
+                        detailChip = format.label,
+                        confirmLabel = "Ya, Bagikan"
+                    ) {
+                        viewModel.shareAudioWithFormat(
+                            fileName = target.fileName,
+                            title = target.title,
+                            format = format
+                        ) { shareIntent ->
+                            context.startActivity(
+                                Intent.createChooser(shareIntent, "Bagikan ${target.title} (${format.name})")
+                            )
+                        }
                     }
                 },
                 onDismiss = { viewModel.closeTrimAndExportSheet() }
+            )
+        }
+
+        pendingConfirmation?.let { request ->
+            ActionConfirmationDialog(
+                request = request,
+                onConfirm = confirmAndProceed,
+                onDismiss = { viewModel.dismissPendingConfirmation() }
             )
         }
     }

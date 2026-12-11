@@ -11,7 +11,7 @@ import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
@@ -271,11 +271,16 @@ fun VoxStudioTheme(
     val (colorScheme, isDark) = resolved
     val view = LocalView.current
     if (!view.isInEditMode) {
-        SideEffect {
-            val window = view.context.findActivity()?.window ?: return@SideEffect
+        LaunchedEffect(view, isDark) {
+            val window = view.context.findActivity()?.window ?: return@LaunchedEffect
             val controller = WindowCompat.getInsetsController(window, view)
-            controller.isAppearanceLightStatusBars = !isDark
-            controller.isAppearanceLightNavigationBars = !isDark
+            val lightBars = !isDark
+            if (controller.isAppearanceLightStatusBars != lightBars) {
+                controller.isAppearanceLightStatusBars = lightBars
+            }
+            if (controller.isAppearanceLightNavigationBars != lightBars) {
+                controller.isAppearanceLightNavigationBars = lightBars
+            }
         }
     }
 

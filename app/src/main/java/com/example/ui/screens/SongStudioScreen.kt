@@ -70,7 +70,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -178,9 +178,16 @@ fun SongStudioScreen(
     }
 
     val triggerDownload: (String, String) -> Unit = { fileName, title ->
-        viewModel.downloadAudioFile(fileName, title) { suggestedName ->
-            pendingSafSourceFile = fileName
-            safDownloadLauncher.launch(suggestedName)
+        viewModel.requestConfirmation(
+            title = "Unduh Lagu AI (WAV)?",
+            question = "Simpan lagu '$title' ke folder Download perangkat kamu?",
+            detailChip = "WAV Studio Master",
+            confirmLabel = "Ya, Unduh"
+        ) {
+            viewModel.downloadAudioFile(fileName, title) { suggestedName ->
+                pendingSafSourceFile = fileName
+                safDownloadLauncher.launch(suggestedName)
+            }
         }
     }
 
@@ -213,32 +220,32 @@ fun SongStudioScreen(
                         )
                     )
                 ),
-                tonalElevation = 6.dp,
-                shadowElevation = 8.dp,
+                tonalElevation = 4.dp,
+                shadowElevation = 2.dp,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .drawBehind {
-                            drawCircle(
-                                brush = Brush.radialGradient(
-                                    colors = listOf(tertiaryGlow.copy(alpha = 0.22f), Color.Transparent),
-                                    center = Offset(size.width * 0.86f, size.height * 0.22f),
-                                    radius = size.width * 0.55f
-                                ),
-                                center = Offset(size.width * 0.86f, size.height * 0.22f),
-                                radius = size.width * 0.55f
+                        .drawWithCache {
+                            val c1 = Offset(size.width * 0.86f, size.height * 0.22f)
+                            val r1 = (size.width * 0.55f).coerceAtLeast(1f)
+                            val b1 = Brush.radialGradient(
+                                colors = listOf(tertiaryGlow.copy(alpha = 0.22f), Color.Transparent),
+                                center = c1,
+                                radius = r1
                             )
-                            drawCircle(
-                                brush = Brush.radialGradient(
-                                    colors = listOf(primaryGlow.copy(alpha = 0.16f), Color.Transparent),
-                                    center = Offset(size.width * 0.15f, size.height * 0.85f),
-                                    radius = size.width * 0.45f
-                                ),
-                                center = Offset(size.width * 0.15f, size.height * 0.85f),
-                                radius = size.width * 0.45f
+                            val c2 = Offset(size.width * 0.15f, size.height * 0.85f)
+                            val r2 = (size.width * 0.45f).coerceAtLeast(1f)
+                            val b2 = Brush.radialGradient(
+                                colors = listOf(primaryGlow.copy(alpha = 0.16f), Color.Transparent),
+                                center = c2,
+                                radius = r2
                             )
+                            onDrawBehind {
+                                drawCircle(brush = b1, center = c1, radius = r1)
+                                drawCircle(brush = b2, center = c2, radius = r2)
+                            }
                         }
                         .padding(18.dp)
                 ) {
@@ -496,7 +503,16 @@ fun SongStudioScreen(
                                 analysisState = songVoiceAnalysis,
                                 isEnhancing = isEnhancingSample,
                                 enhancedNotice = songSampleEnhancedNotice,
-                                onEnhanceClick = { viewModel.enhanceSongCustomSample(context) }
+                                onEnhanceClick = {
+                                    viewModel.requestConfirmation(
+                                        title = "Jernihkan Sampel Vokal?",
+                                        question = "Bersihkan noise latar dan tingkatkan kejernihan '${songCustomSample?.fileName ?: "sampel suara"}'?",
+                                        detailChip = songCustomSample?.fileName,
+                                        confirmLabel = "Ya, Jernihkan"
+                                    ) {
+                                        viewModel.enhanceSongCustomSample(context)
+                                    }
+                                }
                             )
                         }
 
@@ -593,7 +609,16 @@ fun SongStudioScreen(
                                     analysisState = songVoiceAnalysis,
                                     isEnhancing = isEnhancingSample,
                                     enhancedNotice = songSampleEnhancedNotice,
-                                    onEnhanceClick = { viewModel.enhanceSongCustomSample(context) }
+                                    onEnhanceClick = {
+                                        viewModel.requestConfirmation(
+                                            title = "Jernihkan Sampel Vokal?",
+                                            question = "Bersihkan noise latar dan tingkatkan kejernihan '${songCustomSample?.fileName ?: "sampel rekaman"}'?",
+                                            detailChip = songCustomSample?.fileName,
+                                            confirmLabel = "Ya, Jernihkan"
+                                        ) {
+                                            viewModel.enhanceSongCustomSample(context)
+                                        }
+                                    }
                                 )
                             }
                         }
@@ -625,7 +650,20 @@ fun SongStudioScreen(
                             modifier = Modifier.weight(1f)
                         )
                         FilledTonalButton(
-                            onClick = { viewModel.composeSongLyricsWithAi() },
+                            onClick = {
+                                if (songTopicOrLyrics.isBlank()) {
+                                    viewModel.composeSongLyricsWithAi()
+                                } else {
+                                    viewModel.requestConfirmation(
+                                        title = "Buat Lirik & Aransemen AI?",
+                                        question = "Susun lirik lengkap, BPM, dan progresi chord genre ${songGenre.label} dari draf saat ini?",
+                                        detailChip = "${songGenre.label} • $songBpm BPM",
+                                        confirmLabel = "Ya, Buat Lirik"
+                                    ) {
+                                        viewModel.composeSongLyricsWithAi()
+                                    }
+                                }
+                            },
                             enabled = !isComposingLyrics && !isSongBusy,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             colors = ButtonDefaults.filledTonalButtonColors(
@@ -811,7 +849,26 @@ fun SongStudioScreen(
             }
 
             GradientPrimaryButton(
-                onClick = { viewModel.generateFullSong() },
+                onClick = {
+                    val missingCustomSample = songVoiceMode != SongVoiceSourceMode.TEMPLATE && songCustomSample == null
+                    if (missingCustomSample) {
+                        viewModel.generateFullSong()
+                    } else {
+                        val voiceLabel = when (songVoiceMode) {
+                            SongVoiceSourceMode.TEMPLATE -> songSelectedVoice.displayName
+                            SongVoiceSourceMode.UPLOAD -> songCustomSample?.fileName ?: "File Upload"
+                            SongVoiceSourceMode.RECORD -> "Rekaman Mikrofon"
+                        }
+                        viewModel.requestConfirmation(
+                            title = "Generate Lagu AI Sekarang?",
+                            question = "Produksi lagu ${songGenre.label} dengan suara '$voiceLabel' beserta mixing musik dan auto-chord?",
+                            detailChip = "${songGenre.label} • $voiceLabel",
+                            confirmLabel = "Ya, Buat Lagu"
+                        ) {
+                            viewModel.generateFullSong()
+                        }
+                    }
+                },
                 enabled = canGenerateSong,
                 accentPair = Pair(
                     MaterialTheme.colorScheme.primary,
@@ -1007,14 +1064,22 @@ fun SongStudioScreen(
                         AutoChordSheetCard(
                             chordState = chordGenState,
                             onRegenerateClick = {
-                                viewModel.generateChordsForSong(
-                                    localFileName = readyState.localFileName,
-                                    lyrics = readyState.lyrics,
-                                    songTitle = readyState.take.title.removePrefix("[Lagu] "),
-                                    genreLabel = readyState.genreLabel,
-                                    bpm = readyState.bpm,
-                                    hintChords = readyState.chords
-                                )
+                                val songLabel = readyState.take.title.removePrefix("[Lagu] ")
+                                viewModel.requestConfirmation(
+                                    title = "Analisis Ulang Chord Lagu?",
+                                    question = "Ekstrak ulang progresi chord dan panduan voicing untuk lagu '$songLabel'?",
+                                    detailChip = "${readyState.genreLabel} • ${readyState.bpm} BPM",
+                                    confirmLabel = "Ya, Analisis"
+                                ) {
+                                    viewModel.generateChordsForSong(
+                                        localFileName = readyState.localFileName,
+                                        lyrics = readyState.lyrics,
+                                        songTitle = songLabel,
+                                        genreLabel = readyState.genreLabel,
+                                        bpm = readyState.bpm,
+                                        hintChords = readyState.chords
+                                    )
+                                }
                             },
                             onPlayChordClick = { chord ->
                                 viewModel.auditionSingleChord(chord)
@@ -1029,6 +1094,29 @@ fun SongStudioScreen(
                         )
                     }
                 }
+            }
+
+            if (playbackState.activeAudioKey != null) {
+                val activeKey = playbackState.activeAudioKey.orEmpty()
+                Spacer(modifier = Modifier.height(16.dp))
+                MasterPlayerCard(
+                    playbackState = playbackState,
+                    onTogglePlayPause = { viewModel.togglePlayPause() },
+                    onSeek = { viewModel.seekTo(it) },
+                    onDownloadClick = {
+                        triggerDownload(activeKey, playbackState.title)
+                    },
+                    isDownloading = downloadingKey == activeKey,
+                    onShareClick = {
+                        val shareIntent = viewModel.buildShareIntent(activeKey, playbackState.title)
+                        if (shareIntent != null) {
+                            context.startActivity(Intent.createChooser(shareIntent, "Bagikan Lagu AI"))
+                        }
+                    },
+                    onTrimExportClick = {
+                        viewModel.openTrimAndExportSheet(activeKey, playbackState.title)
+                    }
+                )
             }
 
             val activeEffectTarget = playbackState.activeAudioKey
@@ -1059,7 +1147,14 @@ fun SongStudioScreen(
                         viewModel.applyEffectPreset(preset, targetAudioKey = activeEffectTarget)
                     },
                     onResetEffects = {
-                        viewModel.resetVoiceEffects(targetAudioKey = activeEffectTarget)
+                        viewModel.requestConfirmation(
+                            title = "Reset Efek Suara?",
+                            question = "Kembalikan semua slider Pitch, Formant, Reverb, dan Echo ke pengaturan standar?",
+                            confirmLabel = "Ya, Reset",
+                            isDestructive = true
+                        ) {
+                            viewModel.resetVoiceEffects(targetAudioKey = activeEffectTarget)
+                        }
                     },
                     onPreviewWithEffects = {
                         viewModel.commitEffects(targetAudioKey = activeEffectTarget, autoPlay = true)
@@ -1073,32 +1168,18 @@ fun SongStudioScreen(
                     },
                     activeClonedVoiceName = activeClonedName,
                     onSaveTuningToClonedVoice = if (activeClonedName != null) {
-                        { viewModel.applyCloningTuningToActiveProfile(preferSongVoice = true) }
+                        {
+                            viewModel.requestConfirmation(
+                                title = "Simpan Kalibrasi Kloning?",
+                                question = "Simpan tuning pitch saat ini secara permanen ke profil suara '$activeClonedName'?",
+                                detailChip = activeClonedName,
+                                confirmLabel = "Ya, Simpan"
+                            ) {
+                                viewModel.applyCloningTuningToActiveProfile(preferSongVoice = true)
+                            }
+                        }
                     } else {
                         null
-                    }
-                )
-            }
-
-            if (playbackState.activeAudioKey != null) {
-                val activeKey = playbackState.activeAudioKey.orEmpty()
-                Spacer(modifier = Modifier.height(16.dp))
-                MasterPlayerCard(
-                    playbackState = playbackState,
-                    onTogglePlayPause = { viewModel.togglePlayPause() },
-                    onSeek = { viewModel.seekTo(it) },
-                    onDownloadClick = {
-                        triggerDownload(activeKey, playbackState.title)
-                    },
-                    isDownloading = downloadingKey == activeKey,
-                    onShareClick = {
-                        val shareIntent = viewModel.buildShareIntent(activeKey, playbackState.title)
-                        if (shareIntent != null) {
-                            context.startActivity(Intent.createChooser(shareIntent, "Bagikan Lagu AI"))
-                        }
-                    },
-                    onTrimExportClick = {
-                        viewModel.openTrimAndExportSheet(activeKey, playbackState.title)
                     }
                 )
             }
